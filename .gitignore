@@ -1,0 +1,16 @@
+# Compiled binaries & build artifacts
+/bin/
+*.o
+*.a
+*.so
+*.test
+
+# Generated dictionary binaries & downloaded external corpora
+/data/*.dict
+/data/rime-ice/
+
+# Runtime / userdb / logs
+*.wal
+*.snap
+*.log
+*.tmp
