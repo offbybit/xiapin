@@ -145,6 +145,10 @@ type syllCacheKey struct {
 	ids   [defaultMaxWordLen]uint16
 }
 
+const (
+	candFlagLookahead uint8 = 1 << 0
+)
+
 // Decoder performs zero/near-zero-allocation word-lattice construction and
 // N-best beam search over a Shuangpin syllable DAG.
 type Decoder struct {
@@ -167,18 +171,23 @@ type Decoder struct {
 	beamPool       []beamNode
 	pathScratch    []int32
 
-	candBuf      []Candidate
-	metaBuf      []CandidateMeta
-	candSpan     []int
-	candRank     []int
-	seenText     map[string]int
-	segBuf       []Segment
+	candBuf       []Candidate
+	metaBuf       []CandidateMeta
+	candSpan      []int
+	candFlags     []uint8
+	candRank      []int
+	primaryFull   []int
+	primaryPart   []int
+	deferredRank  []int
+	seenText      map[string]int
+	stemSeen      map[string]int
+	segBuf        []Segment
 	rawSegScratch []shuangpin.Segment
-	textBuf      []byte
-	displayBuf   []byte
-	syllKeyBuf   []byte
-	syllCache    map[syllCacheKey]string
-	syllStrCache map[string]string
+	textBuf       []byte
+	displayBuf    []byte
+	syllKeyBuf    []byte
+	syllCache     map[syllCacheKey]string
+	syllStrCache  map[string]string
 
 	// Per-Decode context state for prefix extensions and compound bigrams
 	curDict             DictSource
@@ -232,8 +241,13 @@ func NewDecoder(cfg config.DecoderConfig) *Decoder {
 		candBuf:        make([]Candidate, 0, cfg.MaxCandidates*2),
 		metaBuf:        make([]CandidateMeta, 0, cfg.MaxCandidates*2),
 		candSpan:       make([]int, 0, cfg.MaxCandidates*2),
+		candFlags:      make([]uint8, 0, cfg.MaxCandidates*2),
 		candRank:       make([]int, 0, cfg.MaxCandidates*2),
+		primaryFull:    make([]int, 0, cfg.MaxCandidates),
+		primaryPart:    make([]int, 0, cfg.MaxCandidates),
+		deferredRank:   make([]int, 0, cfg.MaxCandidates*2),
 		seenText:       make(map[string]int, cfg.MaxCandidates*2),
+		stemSeen:       make(map[string]int, cfg.MaxCandidates),
 		segBuf:         make([]Segment, 0, 32),
 		rawSegScratch:  make([]shuangpin.Segment, 0, 32),
 		textBuf:        make([]byte, 0, 128),
@@ -288,6 +302,7 @@ func (d *Decoder) Decode(
 	d.candBuf = d.candBuf[:0]
 	d.metaBuf = d.metaBuf[:0]
 	d.candSpan = d.candSpan[:0]
+	d.candFlags = d.candFlags[:0]
 	d.segBuf = d.segBuf[:0]
 
 	n := len(rawASCII)
@@ -544,12 +559,14 @@ func (d *Decoder) emitPrefixExtensionCandidate(de DictEntry, syllNames []string,
 		extraSylls = 1
 	}
 	var extraPenalty float64
+	var flags uint8
 	if !hasPartialLast {
-		extraPenalty = -2.5*float64(extraSylls) - 2.0
+		extraPenalty = -4.5*float64(extraSylls) - 4.0
+		flags = candFlagLookahead
 	} else {
 		extraPenalty = -1.5 * float64(extraSylls)
 	}
-	d.emitSingleEdgeCandidate(&le, node, endTarget, extraPenalty)
+	d.emitSingleEdgeCandidateWithFlags(&le, node, endTarget, extraPenalty, flags)
 }
 
 func (d *Decoder) emitUserPrefixExtensionCandidate(ue UserEntry, syllCount int, syllNames []string, syllIDs []uint16, endTarget int) {
@@ -839,6 +856,10 @@ func (d *Decoder) emitBeamCandidate(bIdx int32, rawEnd int) {
 }
 
 func (d *Decoder) emitSingleEdgeCandidate(le *latticeEdge, node beamNode, rawEnd int, spanPenalty float64) {
+	d.emitSingleEdgeCandidateWithFlags(le, node, rawEnd, spanPenalty, 0)
+}
+
+func (d *Decoder) emitSingleEdgeCandidateWithFlags(le *latticeEdge, node beamNode, rawEnd int, spanPenalty float64, flags uint8) {
 	total := node.score + spanPenalty
 	cand := Candidate{
 		Text:        le.text,
@@ -857,15 +878,20 @@ func (d *Decoder) emitSingleEdgeCandidate(le *latticeEdge, node beamNode, rawEnd
 			TotalScore:      total,
 		},
 	}
-	d.upsertCandidate(cand, rawEnd)
+	d.upsertCandidateWithFlags(cand, rawEnd, flags)
 }
 
 func (d *Decoder) upsertCandidate(cand Candidate, rawEnd int) {
+	d.upsertCandidateWithFlags(cand, rawEnd, 0)
+}
+
+func (d *Decoder) upsertCandidateWithFlags(cand Candidate, rawEnd int, flags uint8) {
 	if existingIdx, ok := d.seenText[cand.Text]; ok {
 		if cand.Score > d.candBuf[existingIdx].Score {
 			d.candBuf[existingIdx] = cand
 			d.metaBuf[existingIdx] = CandidateMeta{RawEnd: rawEnd}
 			d.candSpan[existingIdx] = rawEnd
+			d.candFlags[existingIdx] = flags
 		}
 		return
 	}
@@ -874,6 +900,17 @@ func (d *Decoder) upsertCandidate(cand Candidate, rawEnd int) {
 	d.candBuf = append(d.candBuf, cand)
 	d.metaBuf = append(d.metaBuf, CandidateMeta{RawEnd: rawEnd})
 	d.candSpan = append(d.candSpan, rawEnd)
+	d.candFlags = append(d.candFlags, flags)
+}
+
+// runePrefixStem returns all runes of s except the final rune (zero-alloc slice),
+// or "" if s has fewer than 2 runes.
+func runePrefixStem(s string) string {
+	_, lastSize := utf8.DecodeLastRuneInString(s)
+	if lastSize <= 0 || lastSize >= len(s) {
+		return ""
+	}
+	return s[:len(s)-lastSize]
 }
 
 func (d *Decoder) sortAndTruncateCandidates(fullLen int) {
@@ -916,6 +953,85 @@ func (d *Decoder) sortAndTruncateCandidates(fullLen int) {
 		}
 		return 0
 	})
+
+	// Diversity & overlap control: prevent same-stem lookahead extensions (e.g. 问题吗/问题吧/问题请)
+	// and near-identical synthetic Viterbi tail variants (e.g. 问替/问踢/问梯) from flooding Page 1,
+	// while preserving all real exact-match SourceUser/SourceDict words and Top-3 full sentences.
+	clear(d.stemSeen)
+	d.primaryFull = d.primaryFull[:0]
+	d.primaryPart = d.primaryPart[:0]
+	d.deferredRank = d.deferredRank[:0]
+
+	exactFullDictCount := 0
+	for _, idx := range d.candRank {
+		if d.candSpan[idx] == fullLen && (d.candBuf[idx].Source == SourceDict || d.candBuf[idx].Source == SourceUser) {
+			exactFullDictCount++
+		}
+	}
+	maxPrimarySentences := 3
+	if exactFullDictCount >= 2 {
+		maxPrimarySentences = 2
+	}
+	const maxPrimaryLookahead = 1
+	sentencePrimary := 0
+	lookaheadPrimary := 0
+
+	for _, idx := range d.candRank {
+		c := d.candBuf[idx]
+		isFull := d.candSpan[idx] == fullLen
+		if !isFull {
+			d.primaryPart = append(d.primaryPart, idx)
+			continue
+		}
+		isLookahead := (d.candFlags[idx] & candFlagLookahead) != 0
+		if isLookahead {
+			stem := runePrefixStem(c.Text)
+			if lookaheadPrimary >= maxPrimaryLookahead || (stem != "" && d.stemSeen[stem] >= 1) {
+				d.deferredRank = append(d.deferredRank, idx)
+				continue
+			}
+			lookaheadPrimary++
+			if stem != "" {
+				d.stemSeen[stem]++
+			}
+			d.primaryFull = append(d.primaryFull, idx)
+			continue
+		}
+		if c.Source == SourceSentence {
+			stem := runePrefixStem(c.Text)
+			if sentencePrimary >= maxPrimarySentences || (stem != "" && d.stemSeen[stem] >= 1) {
+				d.deferredRank = append(d.deferredRank, idx)
+				continue
+			}
+			sentencePrimary++
+			if stem != "" {
+				d.stemSeen[stem]++
+			}
+			d.primaryFull = append(d.primaryFull, idx)
+			continue
+		}
+		if c.Source == SourcePrefix {
+			if c.Length >= 3 {
+				stem := runePrefixStem(c.Text)
+				if stem != "" && d.stemSeen[stem] >= 2 {
+					d.deferredRank = append(d.deferredRank, idx)
+					continue
+				}
+				if stem != "" {
+					d.stemSeen[stem]++
+				}
+			}
+			d.primaryFull = append(d.primaryFull, idx)
+			continue
+		}
+		// Exact full-span SourceUser / SourceDict words are always preserved in primaryFull.
+		d.primaryFull = append(d.primaryFull, idx)
+	}
+
+	d.candRank = d.candRank[:0]
+	d.candRank = append(d.candRank, d.primaryFull...)
+	d.candRank = append(d.candRank, d.primaryPart...)
+	d.candRank = append(d.candRank, d.deferredRank...)
 
 	limit := m
 	if limit > d.cfg.MaxCandidates {

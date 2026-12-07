@@ -416,6 +416,63 @@ func TestDecoderNoCrossWordCompoundBigramFalseBoost(t *testing.T) {
 	}
 }
 
+func TestDecoderCandidateDiversityNoPrefixFlood(t *testing.T) {
+	s, ok := config.GetScheme("ms")
+	if !ok {
+		t.Fatalf("ms scheme missing")
+	}
+	tbl, err := shuangpin.CompileScheme(s)
+	if err != nil {
+		t.Fatalf("compile ms scheme: %v", err)
+	}
+	dec := NewDecoder(config.DefaultConfig().Decoder)
+	dict := newMockDict()
+
+	dict.addWord([]string{"wen"}, "问", 1, -8.0)
+	dict.addWord([]string{"wen"}, "文", 2, -8.2)
+	dict.addWord([]string{"ti"}, "题", 3, -8.5)
+	dict.addWord([]string{"ti"}, "体", 4, -8.7)
+	dict.addWord([]string{"wen", "ti"}, "问题", 10, -6.9)
+	dict.addWord([]string{"wen", "ti"}, "文体", 11, -8.5)
+	dict.addWord([]string{"wen", "ti"}, "问提", 12, -13.9)
+	// Many same-stem 3-char lookahead suffixes that used to flood Page 1:
+	dict.addWord([]string{"wen", "ti", "shi"}, "问题是", 20, -7.3)
+	dict.addWord([]string{"wen", "ti", "ma"}, "问题吗", 21, -9.8)
+	dict.addWord([]string{"wen", "ti", "ba"}, "问题吧", 22, -10.0)
+	dict.addWord([]string{"wen", "ti", "qing"}, "问题请", 23, -10.3)
+	dict.addWord([]string{"wen", "ti", "le"}, "问题了", 24, -10.5)
+
+	res := dec.Decode("wfti", "现在还有一个", tbl, dict, nil)
+	if len(res.Candidates) < 6 {
+		t.Fatalf("expected >= 6 candidates for wfti, got %+v", res.Candidates)
+	}
+	// All 3 exact dict matches must rank in top-3 ahead of lookahead prefix extensions.
+	if res.Candidates[0].Text != "问题" || res.Candidates[1].Text != "文体" || res.Candidates[2].Text != "问提" {
+		t.Fatalf("expected exact dict words 问题/文体/问提 in top-3, got %+v", res.Candidates[:4])
+	}
+	// At most 1 lookahead suffix sharing stem "问题" may appear in top-7 (Page 1).
+	topN := 7
+	if len(res.Candidates) < topN {
+		topN = len(res.Candidates)
+	}
+	prefixCount := 0
+	foundWen := false
+	for i := 0; i < topN; i++ {
+		if res.Candidates[i].Source == SourcePrefix {
+			prefixCount++
+		}
+		if res.Candidates[i].Text == "问" || res.Candidates[i].Text == "文" {
+			foundWen = true
+		}
+	}
+	if prefixCount > 1 {
+		t.Fatalf("expected <= 1 lookahead prefix extension in top-7, got %d: %+v", prefixCount, res.Candidates[:topN])
+	}
+	if !foundWen {
+		t.Fatalf("expected 1st-syllable fallback (问/文) reachable in top-7, got %+v", res.Candidates[:topN])
+	}
+}
+
 func BenchmarkDecodeSentence(b *testing.B) {
 	s, _ := config.GetScheme("ziranma")
 	tbl, _ := shuangpin.CompileScheme(s)
