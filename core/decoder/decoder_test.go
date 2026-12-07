@@ -450,23 +450,21 @@ func TestDecoderCandidateDiversityNoPrefixFlood(t *testing.T) {
 	if res.Candidates[0].Text != "问题" || res.Candidates[1].Text != "文体" || res.Candidates[2].Text != "问提" {
 		t.Fatalf("expected exact dict words 问题/文体/问提 in top-3, got %+v", res.Candidates[:4])
 	}
-	// At most 1 lookahead suffix sharing stem "问题" may appear in top-7 (Page 1).
+	// Complete 2-syllable input must NOT emit unrequested 3-char lookahead words (问题是/问题吗/...).
+	for _, c := range res.Candidates {
+		if c.Length > 2 {
+			t.Fatalf("complete 2-syllable input must not emit longer lookahead candidate %q: %+v", c.Text, res.Candidates)
+		}
+	}
 	topN := 7
 	if len(res.Candidates) < topN {
 		topN = len(res.Candidates)
 	}
-	prefixCount := 0
 	foundWen := false
 	for i := 0; i < topN; i++ {
-		if res.Candidates[i].Source == SourcePrefix {
-			prefixCount++
-		}
 		if res.Candidates[i].Text == "问" || res.Candidates[i].Text == "文" {
 			foundWen = true
 		}
-	}
-	if prefixCount > 1 {
-		t.Fatalf("expected <= 1 lookahead prefix extension in top-7, got %d: %+v", prefixCount, res.Candidates[:topN])
 	}
 	if !foundWen {
 		t.Fatalf("expected 1st-syllable fallback (问/文) reachable in top-7, got %+v", res.Candidates[:topN])

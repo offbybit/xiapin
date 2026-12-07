@@ -473,14 +473,6 @@ func (d *Decoder) expandLatticeDFS(
 				for _, de := range d.dictBuf {
 					d.addLatticeEdge(startPos, e.End, de.Text, de.WordID, de.SyllCount, float64(de.LogProb), 0, false, SourceDict, false, false, "", syllNames, syllSlice)
 				}
-				if startPos == skipSep(rawASCII, 0) && skipSep(rawASCII, e.End) == endTarget {
-					d.dictBuf = dict.LookupPrefix(syllSlice, "", limit/2+4, d.dictBuf[:0])
-					for _, de := range d.dictBuf {
-						if int(de.SyllCount) > depth+1 {
-							d.emitPrefixExtensionCandidate(de, syllNames, syllSlice, endTarget, false)
-						}
-					}
-				}
 			}
 
 			if user != nil {
