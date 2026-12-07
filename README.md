@@ -8,7 +8,7 @@
 [![C99](https://img.shields.io/badge/AI%20Engine-Pure%20C99%20AVX2%20INT8-orange.svg)](models/gpt2_c99/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-**虾拼（XiaPin）** 是一款从零使用 **Golang + 纯 C99** 编写的 **Linux 中文双拼输入法**，面向 Ubuntu、Debian、Linux Mint、Arch 等主流 Linux 桌面环境。**全程零联网、零云端上传、零遥测**，也无需安装 Python、PyTorch 或 ONNX Runtime —— 仅靠进程内嵌的 **57 MiB 纯 C99 INT8 因果 GPT-2** 与 **226 万词 `mmap` 词库**，断网状态下也能在 **1~3 毫秒内** 完成精准上下文选词。
+**虾拼（XiaPin）** 是一款从零使用 **Golang + 纯 C99** 编写的 **Linux 专用中文双拼输入法**（内置微软、自然码、小鹤、紫光、智能 ABC、中文之星、拼音加加 7 套双拼方案），面向 Ubuntu、Debian、Linux Mint、Arch 等主流 Linux 桌面环境。**全程零联网、零云端上传、零遥测**，也无需安装 Python、PyTorch 或 ONNX Runtime —— 仅靠进程内嵌的 **57 MiB 纯 C99 INT8 因果 GPT-2** 与 **226 万词 `mmap` 词库**，断网状态下也能在 **1~3 毫秒内** 完成精准上下文选词。
 
 ---
 
