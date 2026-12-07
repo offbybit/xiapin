@@ -30,7 +30,9 @@
 #define MAX_EVAL_CANDS 64
 #define MAX_CAND_CHARS 8
 #define MAX_BRANCHES 6
-#define GPT2_OMP_THREADS 4
+#ifndef GPT2_OMP_THREADS
+#define GPT2_OMP_THREADS 8
+#endif
 
 typedef struct {
     uint32_t cp;
@@ -94,6 +96,8 @@ typedef struct {
 
     /* Pre-allocated scratch buffers (zero heap allocs during ime_rerank) */
     float* scratch_buf;
+    int8_t* xq_buf;    /* [MAX_BATCH * max(I, H)] dynamically quantized activations */
+    float xq_scales[MAX_BATCH * 32]; /* up to 32 quantization blocks per batch item */
     float* x;          /* [MAX_BATCH * H] */
     float* ln_buf;     /* [MAX_BATCH * H] */
     float* qkv;        /* [MAX_BATCH * 3 * H] */
@@ -163,19 +167,25 @@ static uint32_t lookup_char_id(const gpt2_state* st, uint32_t cp) {
     return st->unk_id;
 }
 
-static inline float hsum256_ps(__m256 v) {
 #if defined(__AVX2__) && defined(__FMA__)
+static inline float hsum256_ps(__m256 v) {
     __m128 hi = _mm256_extractf128_ps(v, 1);
     __m128 lo = _mm256_castps256_ps128(v);
     __m128 s = _mm_add_ps(lo, hi);
     s = _mm_hadd_ps(s, s);
     s = _mm_hadd_ps(s, s);
     return _mm_cvtss_f32(s);
-#else
-    (void)v;
-    return 0.0f;
-#endif
 }
+
+static inline int32_t hsum256_epi32(__m256i v) {
+    __m128i hi = _mm256_extracti128_si256(v, 1);
+    __m128i lo = _mm256_castsi256_si128(v);
+    __m128i s = _mm_add_epi32(lo, hi);
+    s = _mm_add_epi32(s, _mm_srli_si128(s, 8));
+    s = _mm_add_epi32(s, _mm_srli_si128(s, 4));
+    return _mm_cvtsi128_si32(s);
+}
+#endif
 
 static inline float dot_f32_f32(const float* a, const float* b, uint32_t n) {
 #if defined(__AVX2__) && defined(__FMA__)
@@ -237,102 +247,438 @@ static inline float dot_f32_i8(const float* x, const int8_t* w, uint32_t n) {
 #endif
 }
 
-/* Batched INT8 linear: y[b, o] = (bias ? bias[o] : 0) + scale[o] * dot(x[b, :], W_q8[o, :])
-   Reads each weight row ONCE across all B tokens in parallel across OpenMP threads. */
-static void linear_q8_batch(const float* x, const q8_mat* m, const float* bias,
-                            float* y, uint32_t batch) {
+/* Dynamically quantize batch FP32 vectors to symmetric INT8 in [-127, 127]. */
+static void quantize_f32_to_i8_vec(const float* src, int8_t* dst, float* out_scale, uint32_t dim) {
+    float max_abs = 0.0f;
+#if defined(__AVX2__) && defined(__FMA__)
+    const __m256 sign_mask = _mm256_set1_ps(-0.0f);
+    __m256 vmax = _mm256_setzero_ps();
+    uint32_t i = 0;
+    for (; i + 8u <= dim; i += 8u) {
+        __m256 v = _mm256_andnot_ps(sign_mask, _mm256_loadu_ps(src + i));
+        vmax = _mm256_max_ps(vmax, v);
+    }
+    __m128 hi = _mm256_extractf128_ps(vmax, 1);
+    __m128 lo = _mm256_castps256_ps128(vmax);
+    __m128 m = _mm_max_ps(lo, hi);
+    m = _mm_max_ps(m, _mm_movehl_ps(m, m));
+    m = _mm_max_ss(m, _mm_shuffle_ps(m, m, 1));
+    max_abs = _mm_cvtss_f32(m);
+    for (; i < dim; i++) {
+        float a = fabsf(src[i]);
+        if (a > max_abs) max_abs = a;
+    }
+#else
+    for (uint32_t i = 0; i < dim; i++) {
+        float a = fabsf(src[i]);
+        if (a > max_abs) max_abs = a;
+    }
+#endif
+    if (max_abs < 1e-12f) {
+        *out_scale = 0.0f;
+        memset(dst, 0, dim);
+        return;
+    }
+    float scale = max_abs * (1.0f / 127.0f);
+    float inv_scale = 127.0f / max_abs;
+    *out_scale = scale;
+
+#if defined(__AVX2__) && defined(__FMA__)
+    const __m256 vinv = _mm256_set1_ps(inv_scale);
+    const __m256 vlo = _mm256_set1_ps(-127.0f);
+    const __m256 vhi = _mm256_set1_ps(127.0f);
+    uint32_t j = 0;
+    for (; j + 32u <= dim; j += 32u) {
+        __m256i i0 = _mm256_cvtps_epi32(_mm256_max_ps(vlo, _mm256_min_ps(vhi, _mm256_mul_ps(_mm256_loadu_ps(src + j),        vinv))));
+        __m256i i1 = _mm256_cvtps_epi32(_mm256_max_ps(vlo, _mm256_min_ps(vhi, _mm256_mul_ps(_mm256_loadu_ps(src + j + 8u),   vinv))));
+        __m256i i2 = _mm256_cvtps_epi32(_mm256_max_ps(vlo, _mm256_min_ps(vhi, _mm256_mul_ps(_mm256_loadu_ps(src + j + 16u),  vinv))));
+        __m256i i3 = _mm256_cvtps_epi32(_mm256_max_ps(vlo, _mm256_min_ps(vhi, _mm256_mul_ps(_mm256_loadu_ps(src + j + 24u),  vinv))));
+        __m256i p01 = _mm256_packs_epi32(i0, i1);
+        __m256i p23 = _mm256_packs_epi32(i2, i3);
+        __m256i p0123 = _mm256_packs_epi16(p01, p23);
+        /* Fix AVX2 lane-interleaved pack order:
+           p01 has [i0_lo, i1_lo | i0_hi, i1_hi]
+           p23 has [i2_lo, i3_lo | i2_hi, i3_hi]
+           p0123 has [i0_lo, i1_lo, i2_lo, i3_lo | i0_hi, i1_hi, i2_hi, i3_hi] -> permute 32-bit lanes: (0,4,1,5,2,6,3,7) */
+        const __m256i perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+        p0123 = _mm256_permutevar8x32_epi32(p0123, perm);
+        _mm256_storeu_si256((__m256i*)(dst + j), p0123);
+    }
+    for (; j < dim; j++) {
+        int v = (int)lrintf(src[j] * inv_scale);
+        if (v > 127) v = 127;
+        else if (v < -127) v = -127;
+        dst[j] = (int8_t)v;
+    }
+#else
+    for (uint32_t j = 0; j < dim; j++) {
+        int v = (int)lrintf(src[j] * inv_scale);
+        if (v > 127) v = 127;
+        else if (v < -127) v = -127;
+        dst[j] = (int8_t)v;
+    }
+#endif
+}
+
+/* Exact AVX2 INT8xINT8 dot product (assumes both a, b are in [-127, 127]). */
+static inline int32_t dot_i8_i8(const int8_t* a, const int8_t* b, uint32_t n) {
+#if defined(__AVX2__) && defined(__FMA__)
+    const __m256i ones16 = _mm256_set1_epi16(1);
+    __m256i acc0 = _mm256_setzero_si256();
+    __m256i acc1 = _mm256_setzero_si256();
+    uint32_t i = 0;
+    for (; i + 64u <= n; i += 64u) {
+        __m256i va0 = _mm256_loadu_si256((const __m256i*)(a + i));
+        __m256i vb0 = _mm256_loadu_si256((const __m256i*)(b + i));
+        __m256i va1 = _mm256_loadu_si256((const __m256i*)(a + i + 32u));
+        __m256i vb1 = _mm256_loadu_si256((const __m256i*)(b + i + 32u));
+        __m256i ax0 = _mm256_sign_epi8(va0, va0);
+        __m256i sy0 = _mm256_sign_epi8(vb0, va0);
+        __m256i ax1 = _mm256_sign_epi8(va1, va1);
+        __m256i sy1 = _mm256_sign_epi8(vb1, va1);
+        acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(_mm256_maddubs_epi16(ax0, sy0), ones16));
+        acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(_mm256_maddubs_epi16(ax1, sy1), ones16));
+    }
+    acc0 = _mm256_add_epi32(acc0, acc1);
+    for (; i + 32u <= n; i += 32u) {
+        __m256i va0 = _mm256_loadu_si256((const __m256i*)(a + i));
+        __m256i vb0 = _mm256_loadu_si256((const __m256i*)(b + i));
+        __m256i ax0 = _mm256_sign_epi8(va0, va0);
+        __m256i sy0 = _mm256_sign_epi8(vb0, va0);
+        acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(_mm256_maddubs_epi16(ax0, sy0), ones16));
+    }
+    int32_t sum = hsum256_epi32(acc0);
+    for (; i < n; i++) sum += (int32_t)a[i] * (int32_t)b[i];
+    return sum;
+#else
+    int32_t sum = 0;
+    for (uint32_t i = 0; i < n; i++) sum += (int32_t)a[i] * (int32_t)b[i];
+    return sum;
+#endif
+}
+
+/* Compute 4 dot products against one shared weight row `wo` in a single pass. */
+static inline void dot_i8_i8_x4(const int8_t* wo,
+                                const int8_t* x0, const int8_t* x1,
+                                const int8_t* x2, const int8_t* x3,
+                                uint32_t n,
+                                int32_t* s0, int32_t* s1, int32_t* s2, int32_t* s3) {
+#if defined(__AVX2__) && defined(__FMA__)
+    const __m256i ones16 = _mm256_set1_epi16(1);
+    __m256i a0 = _mm256_setzero_si256();
+    __m256i a1 = _mm256_setzero_si256();
+    __m256i a2 = _mm256_setzero_si256();
+    __m256i a3 = _mm256_setzero_si256();
+    uint32_t i = 0;
+    for (; i + 32u <= n; i += 32u) {
+        __m256i vw = _mm256_loadu_si256((const __m256i*)(wo + i));
+        __m256i aw = _mm256_sign_epi8(vw, vw);
+        __m256i p0 = _mm256_maddubs_epi16(aw, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i*)(x0 + i)), vw));
+        __m256i p1 = _mm256_maddubs_epi16(aw, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i*)(x1 + i)), vw));
+        __m256i p2 = _mm256_maddubs_epi16(aw, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i*)(x2 + i)), vw));
+        __m256i p3 = _mm256_maddubs_epi16(aw, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i*)(x3 + i)), vw));
+        a0 = _mm256_add_epi32(a0, _mm256_madd_epi16(p0, ones16));
+        a1 = _mm256_add_epi32(a1, _mm256_madd_epi16(p1, ones16));
+        a2 = _mm256_add_epi32(a2, _mm256_madd_epi16(p2, ones16));
+        a3 = _mm256_add_epi32(a3, _mm256_madd_epi16(p3, ones16));
+    }
+    int32_t r0 = hsum256_epi32(a0);
+    int32_t r1 = hsum256_epi32(a1);
+    int32_t r2 = hsum256_epi32(a2);
+    int32_t r3 = hsum256_epi32(a3);
+    for (; i < n; i++) {
+        int32_t w = (int32_t)wo[i];
+        r0 += w * (int32_t)x0[i];
+        r1 += w * (int32_t)x1[i];
+        r2 += w * (int32_t)x2[i];
+        r3 += w * (int32_t)x3[i];
+    }
+    *s0 = r0; *s1 = r1; *s2 = r2; *s3 = r3;
+#else
+    *s0 = dot_i8_i8(wo, x0, n);
+    *s1 = dot_i8_i8(wo, x1, n);
+    *s2 = dot_i8_i8(wo, x2, n);
+    *s3 = dot_i8_i8(wo, x3, n);
+#endif
+}
+
+/* Compute 2 dot products against one shared weight row `wo` in a single pass. */
+static inline void dot_i8_i8_x2(const int8_t* wo,
+                                const int8_t* x0, const int8_t* x1,
+                                uint32_t n,
+                                int32_t* s0, int32_t* s1) {
+#if defined(__AVX2__) && defined(__FMA__)
+    const __m256i ones16 = _mm256_set1_epi16(1);
+    __m256i a0 = _mm256_setzero_si256();
+    __m256i a1 = _mm256_setzero_si256();
+    uint32_t i = 0;
+    for (; i + 32u <= n; i += 32u) {
+        __m256i vw = _mm256_loadu_si256((const __m256i*)(wo + i));
+        __m256i aw = _mm256_sign_epi8(vw, vw);
+        __m256i p0 = _mm256_maddubs_epi16(aw, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i*)(x0 + i)), vw));
+        __m256i p1 = _mm256_maddubs_epi16(aw, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i*)(x1 + i)), vw));
+        a0 = _mm256_add_epi32(a0, _mm256_madd_epi16(p0, ones16));
+        a1 = _mm256_add_epi32(a1, _mm256_madd_epi16(p1, ones16));
+    }
+    int32_t r0 = hsum256_epi32(a0);
+    int32_t r1 = hsum256_epi32(a1);
+    for (; i < n; i++) {
+        int32_t w = (int32_t)wo[i];
+        r0 += w * (int32_t)x0[i];
+        r1 += w * (int32_t)x1[i];
+    }
+    *s0 = r0; *s1 = r1;
+#else
+    *s0 = dot_i8_i8(wo, x0, n);
+    *s1 = dot_i8_i8(wo, x1, n);
+#endif
+}
+
+/* Must be called inside an active #pragma omp parallel region!
+   Quantizes x[0..batch-1] into st->xq_buf and executes batched INT8xINT8 linear layer. */
+static void linear_q8_omp(gpt2_state* st, const float* x, const q8_mat* m, const float* bias,
+                          float* y, uint32_t batch) {
     const uint32_t out_dim = m->rows;
     const uint32_t in_dim = m->cols;
     const float* scales = m->scales;
     const int8_t* wdata = m->data;
+    int8_t* xq = st->xq_buf;
+    float* xsc = st->xq_scales;
+
+    #pragma omp for schedule(static)
+    for (uint32_t b = 0; b < batch; b++) {
+        quantize_f32_to_i8_vec(x + (size_t)b * in_dim, xq + (size_t)b * in_dim, &xsc[b], in_dim);
+    }
 
     if (batch == 1u) {
-        #pragma omp parallel for schedule(static) num_threads(GPT2_OMP_THREADS)
+        const float xs0 = xsc[0];
+        #pragma omp for schedule(static)
         for (uint32_t o = 0; o < out_dim; o++) {
-            float b = bias ? bias[o] : 0.0f;
-            y[o] = b + scales[o] * dot_f32_i8(x, wdata + (size_t)o * in_dim, in_dim);
+            float bv = bias ? bias[o] : 0.0f;
+            int32_t acc = dot_i8_i8(xq, wdata + (size_t)o * in_dim, in_dim);
+            y[o] = bv + (scales[o] * xs0) * (float)acc;
         }
         return;
     }
 
-    #pragma omp parallel for schedule(static) num_threads(GPT2_OMP_THREADS)
+    #pragma omp for schedule(static)
     for (uint32_t o = 0; o < out_dim; o++) {
         const int8_t* wo = wdata + (size_t)o * in_dim;
         const float sc = scales[o];
         const float bv = bias ? bias[o] : 0.0f;
 
         uint32_t b = 0;
-#if defined(__AVX2__) && defined(__FMA__)
         for (; b + 4u <= batch; b += 4u) {
-            const float* x0 = x + (size_t)(b + 0u) * in_dim;
-            const float* x1 = x + (size_t)(b + 1u) * in_dim;
-            const float* x2 = x + (size_t)(b + 2u) * in_dim;
-            const float* x3 = x + (size_t)(b + 3u) * in_dim;
-            __m256 a0 = _mm256_setzero_ps();
-            __m256 a1 = _mm256_setzero_ps();
-            __m256 a2 = _mm256_setzero_ps();
-            __m256 a3 = _mm256_setzero_ps();
-            uint32_t i = 0;
-            for (; i + 8u <= in_dim; i += 8u) {
-                __m128i wb = _mm_loadl_epi64((const __m128i*)(wo + i));
-                __m256 wv = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(wb));
-                a0 = _mm256_fmadd_ps(_mm256_loadu_ps(x0 + i), wv, a0);
-                a1 = _mm256_fmadd_ps(_mm256_loadu_ps(x1 + i), wv, a1);
-                a2 = _mm256_fmadd_ps(_mm256_loadu_ps(x2 + i), wv, a2);
-                a3 = _mm256_fmadd_ps(_mm256_loadu_ps(x3 + i), wv, a3);
-            }
-            float s0 = hsum256_ps(a0);
-            float s1 = hsum256_ps(a1);
-            float s2 = hsum256_ps(a2);
-            float s3 = hsum256_ps(a3);
-            for (; i < in_dim; i++) {
-                float wv = (float)wo[i];
-                s0 += x0[i] * wv;
-                s1 += x1[i] * wv;
-                s2 += x2[i] * wv;
-                s3 += x3[i] * wv;
-            }
-            y[(size_t)(b + 0u) * out_dim + o] = bv + sc * s0;
-            y[(size_t)(b + 1u) * out_dim + o] = bv + sc * s1;
-            y[(size_t)(b + 2u) * out_dim + o] = bv + sc * s2;
-            y[(size_t)(b + 3u) * out_dim + o] = bv + sc * s3;
+            int32_t s0, s1, s2, s3;
+            dot_i8_i8_x4(wo,
+                         xq + (size_t)(b + 0u) * in_dim,
+                         xq + (size_t)(b + 1u) * in_dim,
+                         xq + (size_t)(b + 2u) * in_dim,
+                         xq + (size_t)(b + 3u) * in_dim,
+                         in_dim, &s0, &s1, &s2, &s3);
+            y[(size_t)(b + 0u) * out_dim + o] = bv + (sc * xsc[b + 0u]) * (float)s0;
+            y[(size_t)(b + 1u) * out_dim + o] = bv + (sc * xsc[b + 1u]) * (float)s1;
+            y[(size_t)(b + 2u) * out_dim + o] = bv + (sc * xsc[b + 2u]) * (float)s2;
+            y[(size_t)(b + 3u) * out_dim + o] = bv + (sc * xsc[b + 3u]) * (float)s3;
         }
-#endif
+        for (; b + 2u <= batch; b += 2u) {
+            int32_t s0, s1;
+            dot_i8_i8_x2(wo,
+                         xq + (size_t)(b + 0u) * in_dim,
+                         xq + (size_t)(b + 1u) * in_dim,
+                         in_dim, &s0, &s1);
+            y[(size_t)(b + 0u) * out_dim + o] = bv + (sc * xsc[b + 0u]) * (float)s0;
+            y[(size_t)(b + 1u) * out_dim + o] = bv + (sc * xsc[b + 1u]) * (float)s1;
+        }
         for (; b < batch; b++) {
-            const float* xb = x + (size_t)b * in_dim;
-            y[(size_t)b * out_dim + o] = bv + sc * dot_f32_i8(xb, wo, in_dim);
+            int32_t s0 = dot_i8_i8(xq + (size_t)b * in_dim, wo, in_dim);
+            y[(size_t)b * out_dim + o] = bv + (sc * xsc[b]) * (float)s0;
         }
     }
 }
 
-static void layer_norm_batch(const float* src, float* dst,
-                             const float* w, const float* b,
-                             uint32_t batch, uint32_t dim) {
+/* Block-wise quantized INT8 linear for outlier-prone activations (e.g. post-GELU ff_mid, block=256).
+   Must be called inside an active #pragma omp parallel region! */
+static void linear_q8_block_omp(gpt2_state* st, const float* x, const q8_mat* m, const float* bias,
+                                float* y, uint32_t batch) {
+    const uint32_t out_dim = m->rows;
+    const uint32_t in_dim = m->cols;
+    const uint32_t blk = 256u;
+    const uint32_t nblk = (in_dim + blk - 1u) / blk;
+    const float* scales = m->scales;
+    const int8_t* wdata = m->data;
+    int8_t* xq = st->xq_buf;
+    float* xsc = st->xq_scales;
+
+    #pragma omp for schedule(static)
+    for (uint32_t bk = 0; bk < batch * nblk; bk++) {
+        uint32_t b = bk / nblk;
+        uint32_t k = bk % nblk;
+        uint32_t off = k * blk;
+        uint32_t len = (off + blk <= in_dim) ? blk : (in_dim - off);
+        quantize_f32_to_i8_vec(x + (size_t)b * in_dim + off,
+                               xq + (size_t)b * in_dim + off,
+                               &xsc[b * nblk + k], len);
+    }
+
+    if (batch == 1u) {
+        #pragma omp for schedule(static)
+        for (uint32_t o = 0; o < out_dim; o++) {
+            const int8_t* wo = wdata + (size_t)o * in_dim;
+            float sum = 0.0f;
+            for (uint32_t k = 0; k < nblk; k++) {
+                uint32_t off = k * blk;
+                uint32_t len = (off + blk <= in_dim) ? blk : (in_dim - off);
+                sum += xsc[k] * (float)dot_i8_i8(xq + off, wo + off, len);
+            }
+            float bv = bias ? bias[o] : 0.0f;
+            y[o] = bv + scales[o] * sum;
+        }
+        return;
+    }
+
+    #pragma omp for schedule(static)
+    for (uint32_t o = 0; o < out_dim; o++) {
+        const int8_t* wo = wdata + (size_t)o * in_dim;
+        const float sc = scales[o];
+        const float bv = bias ? bias[o] : 0.0f;
+
+        uint32_t b = 0;
+        for (; b + 4u <= batch; b += 4u) {
+            float f0 = 0.0f, f1 = 0.0f, f2 = 0.0f, f3 = 0.0f;
+            for (uint32_t k = 0; k < nblk; k++) {
+                uint32_t off = k * blk;
+                uint32_t len = (off + blk <= in_dim) ? blk : (in_dim - off);
+                int32_t s0, s1, s2, s3;
+                dot_i8_i8_x4(wo + off,
+                             xq + (size_t)(b + 0u) * in_dim + off,
+                             xq + (size_t)(b + 1u) * in_dim + off,
+                             xq + (size_t)(b + 2u) * in_dim + off,
+                             xq + (size_t)(b + 3u) * in_dim + off,
+                             len, &s0, &s1, &s2, &s3);
+                f0 += xsc[(b + 0u) * nblk + k] * (float)s0;
+                f1 += xsc[(b + 1u) * nblk + k] * (float)s1;
+                f2 += xsc[(b + 2u) * nblk + k] * (float)s2;
+                f3 += xsc[(b + 3u) * nblk + k] * (float)s3;
+            }
+            y[(size_t)(b + 0u) * out_dim + o] = bv + sc * f0;
+            y[(size_t)(b + 1u) * out_dim + o] = bv + sc * f1;
+            y[(size_t)(b + 2u) * out_dim + o] = bv + sc * f2;
+            y[(size_t)(b + 3u) * out_dim + o] = bv + sc * f3;
+        }
+        for (; b + 2u <= batch; b += 2u) {
+            float f0 = 0.0f, f1 = 0.0f;
+            for (uint32_t k = 0; k < nblk; k++) {
+                uint32_t off = k * blk;
+                uint32_t len = (off + blk <= in_dim) ? blk : (in_dim - off);
+                int32_t s0, s1;
+                dot_i8_i8_x2(wo + off,
+                             xq + (size_t)(b + 0u) * in_dim + off,
+                             xq + (size_t)(b + 1u) * in_dim + off,
+                             len, &s0, &s1);
+                f0 += xsc[(b + 0u) * nblk + k] * (float)s0;
+                f1 += xsc[(b + 1u) * nblk + k] * (float)s1;
+            }
+            y[(size_t)(b + 0u) * out_dim + o] = bv + sc * f0;
+            y[(size_t)(b + 1u) * out_dim + o] = bv + sc * f1;
+        }
+        for (; b < batch; b++) {
+            float f0 = 0.0f;
+            for (uint32_t k = 0; k < nblk; k++) {
+                uint32_t off = k * blk;
+                uint32_t len = (off + blk <= in_dim) ? blk : (in_dim - off);
+                f0 += xsc[b * nblk + k] * (float)dot_i8_i8(xq + (size_t)b * in_dim + off, wo + off, len);
+            }
+            y[(size_t)b * out_dim + o] = bv + sc * f0;
+        }
+    }
+}
+
+static void layer_norm_vec(const float* xs, float* xd, const float* w, const float* b, uint32_t dim) {
+    float mean = 0.0f;
+#if defined(__AVX2__) && defined(__FMA__)
+    __m256 vsum = _mm256_setzero_ps();
+    uint32_t i = 0;
+    for (; i + 8u <= dim; i += 8u) {
+        vsum = _mm256_add_ps(vsum, _mm256_loadu_ps(xs + i));
+    }
+    mean = hsum256_ps(vsum);
+    for (; i < dim; i++) mean += xs[i];
+    mean /= (float)dim;
+
+    __m256 vmean = _mm256_set1_ps(mean);
+    __m256 vvar = _mm256_setzero_ps();
+    i = 0;
+    for (; i + 8u <= dim; i += 8u) {
+        __m256 d = _mm256_sub_ps(_mm256_loadu_ps(xs + i), vmean);
+        vvar = _mm256_fmadd_ps(d, d, vvar);
+    }
+    float var = hsum256_ps(vvar);
+    for (; i < dim; i++) {
+        float d = xs[i] - mean;
+        var += d * d;
+    }
+    var /= (float)dim;
+    float inv_std = 1.0f / sqrtf(var + 1e-5f);
+    __m256 vinv = _mm256_set1_ps(inv_std);
+    i = 0;
+    for (; i + 8u <= dim; i += 8u) {
+        __m256 norm = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(xs + i), vmean), vinv);
+        __m256 out = _mm256_fmadd_ps(norm, _mm256_loadu_ps(w + i), _mm256_loadu_ps(b + i));
+        _mm256_storeu_ps(xd + i, out);
+    }
+    for (; i < dim; i++) {
+        xd[i] = (xs[i] - mean) * inv_std * w[i] + b[i];
+    }
+#else
+    for (uint32_t i = 0; i < dim; i++) mean += xs[i];
+    mean /= (float)dim;
+    float var = 0.0f;
+    for (uint32_t i = 0; i < dim; i++) {
+        float d = xs[i] - mean;
+        var += d * d;
+    }
+    var /= (float)dim;
+    float inv_std = 1.0f / sqrtf(var + 1e-5f);
+    for (uint32_t i = 0; i < dim; i++) {
+        xd[i] = (xs[i] - mean) * inv_std * w[i] + b[i];
+    }
+#endif
+}
+
+static void layer_norm_omp(const float* src, float* dst,
+                           const float* w, const float* b,
+                           uint32_t batch, uint32_t dim) {
+    #pragma omp for schedule(static)
     for (uint32_t t = 0; t < batch; t++) {
-        const float* xs = src + (size_t)t * dim;
-        float* xd = dst + (size_t)t * dim;
-        float mean = 0.0f;
-        for (uint32_t i = 0; i < dim; i++) mean += xs[i];
-        mean /= (float)dim;
-        float var = 0.0f;
-        for (uint32_t i = 0; i < dim; i++) {
-            float d = xs[i] - mean;
-            var += d * d;
-        }
-        var /= (float)dim;
-        float inv_std = 1.0f / sqrtf(var + 1e-5f);
-        for (uint32_t i = 0; i < dim; i++) {
-            xd[i] = (xs[i] - mean) * inv_std * w[i] + b[i];
-        }
+        layer_norm_vec(src + (size_t)t * dim, dst + (size_t)t * dim, w, b, dim);
     }
 }
 
-static void gelu_new_inplace(float* x, size_t n) {
+/* Fast branchless Padé rational tanh approximation (max error < 2e-4 across all R, auto-vectorizes cleanly with AVX2). */
+static inline float fast_tanhf(float x) {
+    if (x > 4.5f) return 1.0f;
+    if (x < -4.5f) return -1.0f;
+    float x2 = x * x;
+    float num = x * (135135.0f + x2 * (17325.0f + x2 * (378.0f + x2)));
+    float den = 135135.0f + x2 * (62370.0f + x2 * (3150.0f + x2 * 28.0f));
+    return num / den;
+}
+
+static void gelu_new_omp(float* x, size_t n) {
     const float k0 = 0.7978845608028654f;
     const float k1 = 0.044715f;
+    #pragma omp for schedule(static)
     for (size_t i = 0; i < n; i++) {
         float v = x[i];
-        x[i] = 0.5f * v * (1.0f + tanhf(k0 * (v + k1 * v * v * v)));
+        x[i] = 0.5f * v * (1.0f + fast_tanhf(k0 * (v + k1 * v * v * v)));
+    }
+}
+
+static void add_residual_omp(float* x, const float* p, size_t n) {
+    #pragma omp for schedule(static)
+    for (size_t i = 0; i < n; i++) {
+        x[i] += p[i];
     }
 }
 
@@ -364,69 +710,74 @@ static void forward_prefix_chunk(gpt2_state* st, const uint32_t* tids, uint32_t 
 
     embed_tokens(st, tids, count, start_pos, 0, st->x);
 
-    for (uint32_t l = 0; l < st->num_layers; l++) {
-        const gpt2_layer* lw = &st->layers[l];
-        layer_norm_batch(st->x, st->ln_buf, lw->ln1_w, lw->ln1_b, count, H);
-        linear_q8_batch(st->ln_buf, &lw->c_attn_w, lw->c_attn_b, st->qkv, count);
+    #pragma omp parallel num_threads(GPT2_OMP_THREADS)
+    {
+        for (uint32_t l = 0; l < st->num_layers; l++) {
+            const gpt2_layer* lw = &st->layers[l];
+            layer_norm_omp(st->x, st->ln_buf, lw->ln1_w, lw->ln1_b, count, H);
+            linear_q8_omp(st, st->ln_buf, &lw->c_attn_w, lw->c_attn_b, st->qkv, count);
 
-        float* lk = st->kv_k + (size_t)l * MAX_SEQ_LEN * H;
-        float* lv = st->kv_v + (size_t)l * MAX_SEQ_LEN * H;
+            float* lk = st->kv_k + (size_t)l * MAX_SEQ_LEN * H;
+            float* lv = st->kv_v + (size_t)l * MAX_SEQ_LEN * H;
 
-        /* Store K, V for new positions into persistent KV-Cache */
-        for (uint32_t t = 0; t < count; t++) {
-            const float* qkv_t = st->qkv + (size_t)t * 3u * H;
-            uint32_t pos = start_pos + t;
-            memcpy(lk + (size_t)pos * H, qkv_t + H,      H * sizeof(float));
-            memcpy(lv + (size_t)pos * H, qkv_t + 2u * H, H * sizeof(float));
-        }
+            /* Store K, V for new positions into persistent KV-Cache */
+            #pragma omp for schedule(static)
+            for (uint32_t t = 0; t < count; t++) {
+                const float* qkv_t = st->qkv + (size_t)t * 3u * H;
+                uint32_t pos = start_pos + t;
+                memcpy(lk + (size_t)pos * H, qkv_t + H,      H * sizeof(float));
+                memcpy(lv + (size_t)pos * H, qkv_t + 2u * H, H * sizeof(float));
+            }
 
-        /* Causal multi-head self-attention for each new position */
-        for (uint32_t t = 0; t < count; t++) {
-            const uint32_t pos = start_pos + t;
-            const uint32_t kv_len = pos + 1u;
-            const float* q_t = st->qkv + (size_t)t * 3u * H;
-            float* out_t = st->attn_out + (size_t)t * H;
-
-            for (uint32_t h = 0; h < heads; h++) {
+            /* Causal multi-head self-attention parallelized over (t, head) */
+            const uint32_t total_th = count * heads;
+            #pragma omp for schedule(static)
+            for (uint32_t th = 0; th < total_th; th++) {
+                uint32_t t = th / heads;
+                uint32_t h = th % heads;
+                const uint32_t pos = start_pos + t;
+                const uint32_t kv_len = pos + 1u;
                 const uint32_t off = h * hd;
-                const float* qh = q_t + off;
+                const float* qh = st->qkv + (size_t)t * 3u * H + off;
+                float* oh = st->attn_out + (size_t)t * H + off;
+                float att[MAX_SEQ_LEN];
+
                 float max_s = -1e30f;
                 for (uint32_t j = 0; j < kv_len; j++) {
                     const float* kj = lk + (size_t)j * H + off;
                     float s = dot_f32_f32(qh, kj, hd) * inv_sqrt_hd;
-                    st->att_scores[j] = s;
+                    att[j] = s;
                     if (s > max_s) max_s = s;
                 }
                 float sum_e = 0.0f;
                 for (uint32_t j = 0; j < kv_len; j++) {
-                    float e = expf(st->att_scores[j] - max_s);
-                    st->att_scores[j] = e;
+                    float e = expf(att[j] - max_s);
+                    att[j] = e;
                     sum_e += e;
                 }
                 float inv_sum = 1.0f / sum_e;
-                float* oh = out_t + off;
                 memset(oh, 0, hd * sizeof(float));
                 for (uint32_t j = 0; j < kv_len; j++) {
-                    float p = st->att_scores[j] * inv_sum;
+                    float p = att[j] * inv_sum;
                     const float* vj = lv + (size_t)j * H + off;
                     for (uint32_t d = 0; d < hd; d++) {
                         oh[d] += p * vj[d];
                     }
                 }
             }
+
+            linear_q8_omp(st, st->attn_out, &lw->c_proj_w, lw->c_proj_b, st->proj, count);
+            add_residual_omp(st->x, st->proj, (size_t)count * H);
+
+            layer_norm_omp(st->x, st->ln_buf, lw->ln2_w, lw->ln2_b, count, H);
+            linear_q8_omp(st, st->ln_buf, &lw->c_fc_w, lw->c_fc_b, st->ff_mid, count);
+            gelu_new_omp(st->ff_mid, (size_t)count * I);
+            linear_q8_block_omp(st, st->ff_mid, &lw->c_mlp_w, lw->c_mlp_b, st->proj, count);
+            add_residual_omp(st->x, st->proj, (size_t)count * H);
         }
-
-        linear_q8_batch(st->attn_out, &lw->c_proj_w, lw->c_proj_b, st->proj, count);
-        for (size_t i = 0; i < (size_t)count * H; i++) st->x[i] += st->proj[i];
-
-        layer_norm_batch(st->x, st->ln_buf, lw->ln2_w, lw->ln2_b, count, H);
-        linear_q8_batch(st->ln_buf, &lw->c_fc_w, lw->c_fc_b, st->ff_mid, count);
-        gelu_new_inplace(st->ff_mid, (size_t)count * I);
-        linear_q8_batch(st->ff_mid, &lw->c_mlp_w, lw->c_mlp_b, st->proj, count);
-        for (size_t i = 0; i < (size_t)count * H; i++) st->x[i] += st->proj[i];
     }
 
-    layer_norm_batch(st->x + (size_t)(count - 1u) * H, st->cached_last_h, st->ln_f_w, st->ln_f_b, 1u, H);
+    layer_norm_vec(st->x + (size_t)(count - 1u) * H, st->cached_last_h, st->ln_f_w, st->ln_f_b, H);
 }
 
 /* Forward B independent branch tokens (e.g., unique first chars of 2-char candidates)
@@ -441,75 +792,85 @@ static void forward_branches(gpt2_state* st, const uint32_t* branch_tids, uint32
 
     embed_tokens(st, branch_tids, B, prefix_len, 1, st->x);
 
-    for (uint32_t l = 0; l < st->num_layers; l++) {
-        const gpt2_layer* lw = &st->layers[l];
-        layer_norm_batch(st->x, st->ln_buf, lw->ln1_w, lw->ln1_b, B, H);
-        linear_q8_batch(st->ln_buf, &lw->c_attn_w, lw->c_attn_b, st->qkv, B);
+    #pragma omp parallel num_threads(GPT2_OMP_THREADS)
+    {
+        for (uint32_t l = 0; l < st->num_layers; l++) {
+            const gpt2_layer* lw = &st->layers[l];
+            layer_norm_omp(st->x, st->ln_buf, lw->ln1_w, lw->ln1_b, B, H);
+            linear_q8_omp(st, st->ln_buf, &lw->c_attn_w, lw->c_attn_b, st->qkv, B);
 
-        const float* lk = st->kv_k + (size_t)l * MAX_SEQ_LEN * H;
-        const float* lv = st->kv_v + (size_t)l * MAX_SEQ_LEN * H;
+            const float* lk = st->kv_k + (size_t)l * MAX_SEQ_LEN * H;
+            const float* lv = st->kv_v + (size_t)l * MAX_SEQ_LEN * H;
 
-        for (uint32_t b = 0; b < B; b++) {
-            const float* qkv_b = st->qkv + (size_t)b * 3u * H;
-            const float* q_b = qkv_b;
-            const float* k_self = qkv_b + H;
-            const float* v_self = qkv_b + 2u * H;
-            float* out_b = st->attn_out + (size_t)b * H;
-
-            for (uint32_t h = 0; h < heads; h++) {
+            const uint32_t total_bh = B * heads;
+            #pragma omp for schedule(static)
+            for (uint32_t bh = 0; bh < total_bh; bh++) {
+                uint32_t b = bh / heads;
+                uint32_t h = bh % heads;
+                const float* qkv_b = st->qkv + (size_t)b * 3u * H;
+                const float* q_b = qkv_b;
+                const float* k_self = qkv_b + H;
+                const float* v_self = qkv_b + 2u * H;
                 const uint32_t off = h * hd;
                 const float* qh = q_b + off;
+                float* oh = st->attn_out + (size_t)b * H + off;
+                float att[MAX_SEQ_LEN];
+
                 float max_s = -1e30f;
                 for (uint32_t j = 0; j < prefix_len; j++) {
                     float s = dot_f32_f32(qh, lk + (size_t)j * H + off, hd) * inv_sqrt_hd;
-                    st->att_scores[j] = s;
+                    att[j] = s;
                     if (s > max_s) max_s = s;
                 }
                 float s_self = dot_f32_f32(qh, k_self + off, hd) * inv_sqrt_hd;
-                st->att_scores[prefix_len] = s_self;
+                att[prefix_len] = s_self;
                 if (s_self > max_s) max_s = s_self;
 
                 float sum_e = 0.0f;
                 for (uint32_t j = 0; j <= prefix_len; j++) {
-                    float e = expf(st->att_scores[j] - max_s);
-                    st->att_scores[j] = e;
+                    float e = expf(att[j] - max_s);
+                    att[j] = e;
                     sum_e += e;
                 }
                 float inv_sum = 1.0f / sum_e;
-                float* oh = out_b + off;
                 memset(oh, 0, hd * sizeof(float));
                 for (uint32_t j = 0; j < prefix_len; j++) {
-                    float p = st->att_scores[j] * inv_sum;
+                    float p = att[j] * inv_sum;
                     const float* vj = lv + (size_t)j * H + off;
                     for (uint32_t d = 0; d < hd; d++) oh[d] += p * vj[d];
                 }
-                float p_self = st->att_scores[prefix_len] * inv_sum;
+                float p_self = att[prefix_len] * inv_sum;
                 const float* vs = v_self + off;
                 for (uint32_t d = 0; d < hd; d++) oh[d] += p_self * vs[d];
             }
+
+            linear_q8_omp(st, st->attn_out, &lw->c_proj_w, lw->c_proj_b, st->proj, B);
+            add_residual_omp(st->x, st->proj, (size_t)B * H);
+
+            layer_norm_omp(st->x, st->ln_buf, lw->ln2_w, lw->ln2_b, B, H);
+            linear_q8_omp(st, st->ln_buf, &lw->c_fc_w, lw->c_fc_b, st->ff_mid, B);
+            gelu_new_omp(st->ff_mid, (size_t)B * I);
+            linear_q8_block_omp(st, st->ff_mid, &lw->c_mlp_w, lw->c_mlp_b, st->proj, B);
+            add_residual_omp(st->x, st->proj, (size_t)B * H);
         }
 
-        linear_q8_batch(st->attn_out, &lw->c_proj_w, lw->c_proj_b, st->proj, B);
-        for (size_t i = 0; i < (size_t)B * H; i++) st->x[i] += st->proj[i];
-
-        layer_norm_batch(st->x, st->ln_buf, lw->ln2_w, lw->ln2_b, B, H);
-        linear_q8_batch(st->ln_buf, &lw->c_fc_w, lw->c_fc_b, st->ff_mid, B);
-        gelu_new_inplace(st->ff_mid, (size_t)B * I);
-        linear_q8_batch(st->ff_mid, &lw->c_mlp_w, lw->c_mlp_b, st->proj, B);
-        for (size_t i = 0; i < (size_t)B * H; i++) st->x[i] += st->proj[i];
+        layer_norm_omp(st->x, st->branch_h, st->ln_f_w, st->ln_f_b, B, H);
     }
-
-    layer_norm_batch(st->x, st->branch_h, st->ln_f_w, st->ln_f_b, B, H);
 }
 
-/* Compute exact log-sum-exp over vocabulary for B hidden vectors in ONE parallel pass over wte. */
-static void compute_lse_batch(const gpt2_state* st, const float* h_vecs, uint32_t B, float* out_lse) {
+/* Compute log-sum-exp over vocabulary for B hidden vectors in ONE parallel batched INT8 pass over wte. */
+static void compute_lse_batch(gpt2_state* st, const float* h_vecs, uint32_t B, float* out_lse) {
     const uint32_t V = st->vocab_size;
     const uint32_t H = st->hidden_size;
     const float* scales = st->wte.scales;
     const int8_t* wdata = st->wte.data;
+    int8_t* hq = st->xq_buf;
+    float* hsc = st->xq_scales;
 
-    /* Streaming online log-sum-exp per thread, then exact merge */
+    for (uint32_t b = 0; b < B; b++) {
+        quantize_f32_to_i8_vec(h_vecs + (size_t)b * H, hq + (size_t)b * H, &hsc[b], H);
+    }
+
     float t_max[GPT2_OMP_THREADS][MAX_BRANCHES];
     double t_sum[GPT2_OMP_THREADS][MAX_BRANCHES];
     for (int t = 0; t < GPT2_OMP_THREADS; t++) {
@@ -533,28 +894,59 @@ static void compute_lse_batch(const gpt2_state* st, const float* h_vecs, uint32_
         if (v_end > V) v_end = V;
 
         float lmax[MAX_BRANCHES];
-        double lsum[MAX_BRANCHES];
+        float lsum[MAX_BRANCHES];
         for (uint32_t b = 0; b < B; b++) {
             lmax[b] = -1e30f;
-            lsum[b] = 0.0;
+            lsum[b] = 0.0f;
         }
 
         for (uint32_t v = v_start; v < v_end; v++) {
             const int8_t* wv = wdata + (size_t)v * H;
             const float sc = scales[v];
-            for (uint32_t b = 0; b < B; b++) {
-                float logit = sc * dot_f32_i8(h_vecs + (size_t)b * H, wv, H);
-                if (logit > lmax[b]) {
-                    lsum[b] = lsum[b] * exp((double)(lmax[b] - logit)) + 1.0;
-                    lmax[b] = logit;
-                } else {
-                    lsum[b] += exp((double)(logit - lmax[b]));
+            float logits[MAX_BRANCHES];
+
+            uint32_t b = 0;
+            for (; b + 4u <= B; b += 4u) {
+                int32_t s0, s1, s2, s3;
+                dot_i8_i8_x4(wv,
+                             hq + (size_t)(b + 0u) * H,
+                             hq + (size_t)(b + 1u) * H,
+                             hq + (size_t)(b + 2u) * H,
+                             hq + (size_t)(b + 3u) * H,
+                             H, &s0, &s1, &s2, &s3);
+                logits[b + 0u] = (sc * hsc[b + 0u]) * (float)s0;
+                logits[b + 1u] = (sc * hsc[b + 1u]) * (float)s1;
+                logits[b + 2u] = (sc * hsc[b + 2u]) * (float)s2;
+                logits[b + 3u] = (sc * hsc[b + 3u]) * (float)s3;
+            }
+            for (; b + 2u <= B; b += 2u) {
+                int32_t s0, s1;
+                dot_i8_i8_x2(wv,
+                             hq + (size_t)(b + 0u) * H,
+                             hq + (size_t)(b + 1u) * H,
+                             H, &s0, &s1);
+                logits[b + 0u] = (sc * hsc[b + 0u]) * (float)s0;
+                logits[b + 1u] = (sc * hsc[b + 1u]) * (float)s1;
+            }
+            for (; b < B; b++) {
+                int32_t s0 = dot_i8_i8(hq + (size_t)b * H, wv, H);
+                logits[b] = (sc * hsc[b]) * (float)s0;
+            }
+
+            for (uint32_t k = 0; k < B; k++) {
+                float logit = logits[k];
+                float diff = logit - lmax[k];
+                if (diff > 0.0f) {
+                    lsum[k] = (diff < 16.0f) ? (lsum[k] * expf(-diff) + 1.0f) : 1.0f;
+                    lmax[k] = logit;
+                } else if (diff > -14.0f) {
+                    lsum[k] += expf(diff);
                 }
             }
         }
         for (uint32_t b = 0; b < B; b++) {
             t_max[tid][b] = lmax[b];
-            t_sum[tid][b] = lsum[b];
+            t_sum[tid][b] = (double)lsum[b];
         }
     }
 
@@ -603,6 +995,7 @@ static int parse_q8_mat(const uint8_t* base, size_t fsize, size_t* off, uint32_t
 }
 
 static void free_state_locked(void) {
+    if (g_st.xq_buf) { free(g_st.xq_buf); g_st.xq_buf = NULL; }
     if (g_st.scratch_buf) { free(g_st.scratch_buf); g_st.scratch_buf = NULL; }
     if (g_st.kv_k) { free(g_st.kv_k); g_st.kv_k = NULL; }
     if (g_st.layers) { free(g_st.layers); g_st.layers = NULL; }
@@ -781,6 +1174,14 @@ int ime_rerank_init(const char* model_path) {
     g_st.branch_h   = sp; sp += (size_t)MAX_BRANCHES * H;
     g_st.att_scores = sp;
 
+    uint32_t max_dim = I > H ? I : H;
+    g_st.xq_buf = (int8_t*)malloc((size_t)MAX_BATCH * max_dim);
+    if (!g_st.xq_buf) {
+        free_state_locked();
+        pthread_mutex_unlock(&g_mu);
+        return IME_RERANK_ERR_INTERNAL;
+    }
+
     g_st.initialized = 1;
     g_st.cached_len = 0;
     g_st.cached_lse0_valid = 0;
@@ -913,13 +1314,9 @@ int ime_rerank(const char* prefix_utf8,
         }
     } else {
         /* Multi-char candidates: exact log P(c0|prefix) + log P(c1|prefix,c0) via batched KV-Cache branches */
-        if (!g_st.cached_lse0_valid) {
-            compute_lse_batch(&g_st, g_st.cached_last_h, 1u, &g_st.cached_lse0);
-            g_st.cached_lse0_valid = 1;
-        }
-
         uint32_t branch_tids[MAX_BRANCHES];
         uint32_t num_branches = 0;
+        int has_tail_cand = 0;
         for (int i = 0; i < eval_n; i++) {
             if (cand_lens[i] != primary_len) continue;
             uint32_t t0 = cand_ids[i][0];
@@ -927,9 +1324,23 @@ int ime_rerank(const char* prefix_utf8,
             for (uint32_t b = 0; b < num_branches; b++) {
                 if (branch_tids[b] == t0) { found = 1; break; }
             }
-            if (!found && num_branches < MAX_BRANCHES) {
-                branch_tids[num_branches++] = t0;
+            if (!found) {
+                if (num_branches < MAX_BRANCHES) {
+                    branch_tids[num_branches++] = t0;
+                } else {
+                    has_tail_cand = 1;
+                }
             }
+        }
+
+        /* lse0 cancels completely during zero-centering unless tail candidates exist outside MAX_BRANCHES. */
+        float lse0 = 0.0f;
+        if (has_tail_cand) {
+            if (!g_st.cached_lse0_valid) {
+                compute_lse_batch(&g_st, g_st.cached_last_h, 1u, &g_st.cached_lse0);
+                g_st.cached_lse0_valid = 1;
+            }
+            lse0 = g_st.cached_lse0;
         }
 
         float branch_lse1[MAX_BRANCHES];
@@ -943,7 +1354,7 @@ int ime_rerank(const char* prefix_utf8,
             if (cand_lens[i] != primary_len) continue;
             uint32_t t0 = cand_ids[i][0];
             uint32_t t1 = cand_ids[i][1];
-            float lp0 = token_logit(&g_st, g_st.cached_last_h, t0) - g_st.cached_lse0;
+            float lp0 = token_logit(&g_st, g_st.cached_last_h, t0) - lse0;
 
             int bidx = -1;
             for (uint32_t b = 0; b < num_branches; b++) {

@@ -88,21 +88,28 @@ type UserSource interface {
 }
 
 type latticeEdge struct {
-	start             int
-	end               int
-	text              string
-	wordID            uint32
-	syllCount         uint8
-	unigramLogP       float64
-	userFreq          uint32
-	isPhrase          bool
-	source            CandidateSource
-	isPartial         bool
-	isTrailingPartial bool
-	syllKey           string
-	sylls             [defaultMaxWordLen]string
-	syllIDs           [defaultMaxWordLen]uint16
-	numSylls          uint8
+	start              int
+	end                int
+	nextPos            int
+	text               string
+	wordID             uint32
+	syllCount          uint8
+	unigramLogP        float64
+	lmDelta            float64
+	userDelta          float64
+	lenDelta           float64
+	bonusDelta         float64
+	baseDelta          float64
+	backoffBigramDelta float64
+	userFreq           uint32
+	isPhrase           bool
+	source             CandidateSource
+	isPartial          bool
+	isTrailingPartial  bool
+	syllKey            string
+	sylls              [defaultMaxWordLen]string
+	syllIDs            [defaultMaxWordLen]uint16
+	numSylls           uint8
 }
 
 type beamNode struct {
@@ -154,9 +161,11 @@ type Decoder struct {
 	syllNmBuf [defaultMaxWordLen]string
 	keyBuf    []byte
 
-	beamBuckets [][]int32
-	beamPool    []beamNode
-	pathScratch []int32
+	beamBuckets    [][]int32
+	beamWorstScore []float64
+	beamWorstIdx   []int
+	beamPool       []beamNode
+	pathScratch    []int32
 
 	candBuf      []Candidate
 	metaBuf      []CandidateMeta
@@ -216,6 +225,8 @@ func NewDecoder(cfg config.DecoderConfig) *Decoder {
 		userBuf:        make([]UserEntry, 0, 32),
 		keyBuf:         make([]byte, 0, 128),
 		beamBuckets:    make([][]int32, initMaxLen+1),
+		beamWorstScore: make([]float64, initMaxLen+1),
+		beamWorstIdx:   make([]int, initMaxLen+1),
 		beamPool:       make([]beamNode, 0, 512),
 		pathScratch:    make([]int32, 0, 32),
 		candBuf:        make([]Candidate, 0, cfg.MaxCandidates*2),
@@ -258,6 +269,8 @@ func (d *Decoder) ensureCapacity(n int) {
 		old := len(d.beamBuckets)
 		for i := old; i <= n; i++ {
 			d.beamBuckets = append(d.beamBuckets, make([]int32, 0, d.cfg.BeamWidth+4))
+			d.beamWorstScore = append(d.beamWorstScore, 0)
+			d.beamWorstIdx = append(d.beamWorstIdx, 0)
 		}
 	}
 }
@@ -320,12 +333,14 @@ func (d *Decoder) Decode(
 	// 2. N-best beam search from start = skipSep(rawASCII, 0) to n.
 	d.beamPool = d.beamPool[:0]
 	firstPos := skipSep(rawASCII, 0)
+	bw := d.cfg.BeamWidth
+	canPrune := d.cfg.BigramWeight >= 0
 	if firstPos < n {
 		for _, leIdx := range d.latticeBuckets[firstPos] {
 			le := &d.lattice[leIdx]
+			le.nextPos = skipSep(rawASCII, le.end)
 			node := d.scoreTransition(nil, le, leIdx, prevCtxWordID, dict)
-			nextPos := skipSep(rawASCII, le.end)
-			d.insertBeam(nextPos, node)
+			d.insertBeam(le.nextPos, node)
 		}
 
 		for pos := firstPos + 1; pos < n; pos++ {
@@ -340,13 +355,28 @@ func (d *Decoder) Decode(
 			if len(les) == 0 {
 				continue
 			}
+			// Precompute nextPos once for each edge at this position.
+			for _, leIdx := range les {
+				le := &d.lattice[leIdx]
+				le.nextPos = skipSep(rawASCII, le.end)
+			}
 			for _, bIdx := range bucket {
 				prev := d.beamPool[bIdx]
+				prevScore := prev.score
+				prevWord := prev.lastWordID
 				for _, leIdx := range les {
 					le := &d.lattice[leIdx]
-					node := d.scoreTransition(&prev, le, leIdx, prev.lastWordID, dict)
+					nextPos := le.nextPos
+					// Exact branch-and-bound: since bigram log-prob <= 0, prevScore + le.baseDelta
+					// is an exact upper bound on the resulting node score.
+					if canPrune && len(d.beamBuckets[nextPos]) >= bw && prevScore+le.baseDelta <= d.beamWorstScore[nextPos] {
+						continue
+					}
+					node := d.scoreTransition(&prev, le, leIdx, prevWord, dict)
+					if len(d.beamBuckets[nextPos]) >= bw && node.score <= d.beamWorstScore[nextPos] {
+						continue
+					}
 					node.prevNodeIdx = bIdx
-					nextPos := skipSep(rawASCII, le.end)
 					d.insertBeam(nextPos, node)
 				}
 			}
@@ -503,6 +533,7 @@ func (d *Decoder) emitPrefixExtensionCandidate(de DictEntry, syllNames []string,
 		isTrailingPartial: true,
 		numSylls:          uint8(len(syllNames)),
 	}
+	d.populateEdgeScores(&le)
 	for i := 0; i < len(syllNames) && i < defaultMaxWordLen; i++ {
 		le.sylls[i] = syllNames[i]
 		le.syllIDs[i] = syllIDs[i]
@@ -545,6 +576,7 @@ func (d *Decoder) emitUserPrefixExtensionCandidate(ue UserEntry, syllCount int, 
 		syllKey:           ue.SyllableKey,
 		numSylls:          uint8(len(syllNames)),
 	}
+	d.populateEdgeScores(&le)
 	for i := 0; i < len(syllNames) && i < defaultMaxWordLen; i++ {
 		le.sylls[i] = syllNames[i]
 		le.syllIDs[i] = syllIDs[i]
@@ -570,6 +602,36 @@ func countSyllables(syllKey string) int {
 		}
 	}
 	return n
+}
+
+func (d *Decoder) populateEdgeScores(le *latticeEdge) {
+	unigram := le.unigramLogP
+	le.lmDelta = d.cfg.LMWeight * unigram
+
+	if le.userFreq > 0 {
+		ud := d.cfg.UserFreqWeight * math.Log1p(float64(le.userFreq))
+		if le.isPhrase {
+			ud += 0.35 * d.cfg.UserFreqWeight
+		}
+		le.userDelta = ud
+	}
+	le.lenDelta = -d.cfg.LengthPenalty
+	if le.isPartial {
+		bd := -d.cfg.PrefixPenalty
+		if !le.isTrailingPartial {
+			bd -= 2.0 * d.cfg.PrefixPenalty
+		}
+		le.bonusDelta = bd
+	} else {
+		le.bonusDelta = d.cfg.ExactMatchBonus
+	}
+	le.baseDelta = le.lmDelta + le.userDelta + le.lenDelta + le.bonusDelta
+
+	backoff := unigram - 4.0
+	if backoff < d.cfg.OOVUnigramLogP {
+		backoff = d.cfg.OOVUnigramLogP
+	}
+	le.backoffBigramDelta = d.cfg.BigramWeight * backoff
 }
 
 func (d *Decoder) addLatticeEdge(
@@ -606,6 +668,7 @@ func (d *Decoder) addLatticeEdge(
 		syllKey:           syllKey,
 		numSylls:          uint8(len(syllNames)),
 	}
+	d.populateEdgeScores(&le)
 	for i := 0; i < len(syllNames) && i < defaultMaxWordLen; i++ {
 		le.sylls[i] = syllNames[i]
 		le.syllIDs[i] = syllIDs[i]
@@ -621,9 +684,6 @@ func (d *Decoder) scoreTransition(
 	prevWordID uint32,
 	dict DictSource,
 ) beamNode {
-	unigram := le.unigramLogP
-	lmDelta := d.cfg.LMWeight * unigram
-
 	var bigramDelta float64
 	if prevWordID != 0 && dict != nil {
 		matched := false
@@ -660,32 +720,8 @@ func (d *Decoder) scoreTransition(
 			}
 		}
 		if !matched {
-			backoff := unigram - 4.0
-			if backoff < d.cfg.OOVUnigramLogP {
-				backoff = d.cfg.OOVUnigramLogP
-			}
-			bigramDelta = d.cfg.BigramWeight * backoff
+			bigramDelta = le.backoffBigramDelta
 		}
-	}
-
-	var userDelta float64
-	if le.userFreq > 0 {
-		userDelta = d.cfg.UserFreqWeight * math.Log1p(float64(le.userFreq))
-		if le.isPhrase {
-			userDelta += 0.35 * d.cfg.UserFreqWeight
-		}
-	}
-
-	lenDelta := -d.cfg.LengthPenalty
-
-	var bonusDelta float64
-	if le.isPartial {
-		bonusDelta = -d.cfg.PrefixPenalty
-		if !le.isTrailingPartial {
-			bonusDelta -= 2.0 * d.cfg.PrefixPenalty
-		}
-	} else {
-		bonusDelta = d.cfg.ExactMatchBonus
 	}
 
 	var node beamNode
@@ -694,12 +730,12 @@ func (d *Decoder) scoreTransition(
 	} else {
 		node.prevNodeIdx = -1
 	}
-	node.lmScore += lmDelta
-	node.wordFreq += unigram
+	node.lmScore += le.lmDelta
+	node.wordFreq += le.unigramLogP
 	node.bigramScore += bigramDelta
-	node.userScore += userDelta
-	node.lenPenalty += lenDelta
-	node.exactBonus += bonusDelta
+	node.userScore += le.userDelta
+	node.lenPenalty += le.lenDelta
+	node.exactBonus += le.bonusDelta
 	node.score = node.lmScore + node.bigramScore + node.userScore + node.lenPenalty + node.exactBonus
 	node.lastWordID = le.wordID
 	node.wordCount++
@@ -710,15 +746,8 @@ func (d *Decoder) scoreTransition(
 	return node
 }
 
-func (d *Decoder) insertBeam(pos int, node beamNode) {
+func (d *Decoder) refreshBeamWorst(pos int) {
 	bucket := d.beamBuckets[pos]
-	bw := d.cfg.BeamWidth
-	if len(bucket) < bw {
-		poolIdx := int32(len(d.beamPool))
-		d.beamPool = append(d.beamPool, node)
-		d.beamBuckets[pos] = append(bucket, poolIdx)
-		return
-	}
 	worstPos := 0
 	worstScore := d.beamPool[bucket[0]].score
 	for i := 1; i < len(bucket); i++ {
@@ -727,11 +756,30 @@ func (d *Decoder) insertBeam(pos int, node beamNode) {
 			worstPos = i
 		}
 	}
-	if node.score > worstScore {
+	d.beamWorstIdx[pos] = worstPos
+	d.beamWorstScore[pos] = worstScore
+}
+
+func (d *Decoder) insertBeam(pos int, node beamNode) {
+	bucket := d.beamBuckets[pos]
+	bw := d.cfg.BeamWidth
+	if len(bucket) < bw {
 		poolIdx := int32(len(d.beamPool))
 		d.beamPool = append(d.beamPool, node)
-		bucket[worstPos] = poolIdx
+		bucket = append(bucket, poolIdx)
+		d.beamBuckets[pos] = bucket
+		if len(bucket) == bw {
+			d.refreshBeamWorst(pos)
+		}
+		return
 	}
+	if node.score <= d.beamWorstScore[pos] {
+		return
+	}
+	poolIdx := int32(len(d.beamPool))
+	d.beamPool = append(d.beamPool, node)
+	bucket[d.beamWorstIdx[pos]] = poolIdx
+	d.refreshBeamWorst(pos)
 }
 
 func (d *Decoder) emitBeamCandidate(bIdx int32, rawEnd int) {

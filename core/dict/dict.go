@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unsafe"
@@ -34,6 +35,9 @@ type MmapDict struct {
 	dat        []datSlot
 	postings   []postingEntry
 	bigrams    []bigramEntry
+	bigramOnce sync.Once
+	bigramHas  []uint64          // 1 bit per wordID: whether prevWordID has any outgoing bigrams
+	bigramSpan map[uint32]uint64 // prevWordID -> (uint64(start)<<32 | uint64(end)) in d.bigrams
 	fileBytes  int64
 	loadTimeNs int64
 }
@@ -299,15 +303,16 @@ func (d *MmapDict) LookupPrefix(syllables []uint16, partialPrefix string, limit 
 	}
 
 	base := len(dst)
+	var tr topKTracker
 	if partialPrefix == "" {
 		// Include exact node postings (if any) and 1-syllable extensions.
-		dst = d.collectTopNode(cur, base, limit, dst)
+		dst = d.collectTopNode(cur, base, limit, &tr, dst)
 		for s := 1; s < len(d.syllNames); s++ {
 			next := int64(d.dat[cur].Base) + int64(s)
 			if next <= 0 || next >= datLen || d.dat[next].Check != cur {
 				continue
 			}
-			dst = d.collectTopNode(int32(next), base, limit, dst)
+			dst = d.collectTopNode(int32(next), base, limit, &tr, dst)
 		}
 		sortEntriesDesc(dst[base:])
 		return dst
@@ -326,7 +331,7 @@ func (d *MmapDict) LookupPrefix(syllables []uint16, partialPrefix string, limit 
 		if next <= 0 || next >= datLen || d.dat[next].Check != cur {
 			continue
 		}
-		dst = d.collectTopNode(int32(next), base, limit, dst)
+		dst = d.collectTopNode(int32(next), base, limit, &tr, dst)
 	}
 
 	sortEntriesDesc(dst[base:])
@@ -375,7 +380,30 @@ func (d *MmapDict) prefixSyllableRange(prefix string) (uint16, uint16) {
 	return uint16(start), uint16(lo - 1)
 }
 
-func (d *MmapDict) collectTopNode(node int32, base int, limit int, dst []core.DictEntry) []core.DictEntry {
+type topKTracker struct {
+	minIdx   int
+	minScore float32
+	minWord  uint32
+	full     bool
+}
+
+func (t *topKTracker) recomputeMin(dst []core.DictEntry, base int) {
+	minIdx := base
+	minScore := dst[base].LogProb
+	minWord := dst[base].WordID
+	for k := base + 1; k < len(dst); k++ {
+		if dst[k].LogProb < minScore || (dst[k].LogProb == minScore && dst[k].WordID > minWord) {
+			minScore = dst[k].LogProb
+			minWord = dst[k].WordID
+			minIdx = k
+		}
+	}
+	t.minIdx = minIdx
+	t.minScore = minScore
+	t.minWord = minWord
+}
+
+func (d *MmapDict) collectTopNode(node int32, base int, limit int, tr *topKTracker, dst []core.DictEntry) []core.DictEntry {
 	slot := d.dat[node]
 	if slot.PostCount == 0 {
 		return dst
@@ -399,14 +427,21 @@ func (d *MmapDict) collectTopNode(node int32, base int, limit int, dst []core.Di
 		return dst
 	}
 
+	// Fast O(1) rejection when heap is already full and the best posting of this node cannot beat minScore.
+	if tr.full {
+		p0 := d.postings[start]
+		if p0.Score < tr.minScore || (p0.Score == tr.minScore && p0.WordID >= tr.minWord) {
+			return dst
+		}
+	}
+
 	maxItems := int(slot.PostCount)
 	if maxItems > limit {
 		maxItems = limit
 	}
 	for i := 0; i < maxItems; i++ {
 		p := d.postings[start+uint64(i)]
-		curCount := len(dst) - base
-		if curCount < limit {
+		if !tr.full {
 			dst = append(dst, core.DictEntry{
 				Text:      d.wordText(p.WordID),
 				WordID:    p.WordID,
@@ -414,30 +449,24 @@ func (d *MmapDict) collectTopNode(node int32, base int, limit int, dst []core.Di
 				LogProb:   p.Score,
 				Flags:     p.Flags,
 			})
+			if len(dst)-base >= limit {
+				tr.full = true
+				tr.recomputeMin(dst, base)
+			}
 			continue
 		}
-		// Find current minimum in dst[base:].
-		minIdx := base
-		minScore := dst[base].LogProb
-		minWord := dst[base].WordID
-		for k := base + 1; k < len(dst); k++ {
-			if dst[k].LogProb < minScore || (dst[k].LogProb == minScore && dst[k].WordID > minWord) {
-				minScore = dst[k].LogProb
-				minWord = dst[k].WordID
-				minIdx = k
-			}
-		}
-		if p.Score < minScore || (p.Score == minScore && p.WordID >= minWord) {
+		if p.Score < tr.minScore || (p.Score == tr.minScore && p.WordID >= tr.minWord) {
 			// Postings within a node are sorted descending, so no remaining item can beat minScore.
 			break
 		}
-		dst[minIdx] = core.DictEntry{
+		dst[tr.minIdx] = core.DictEntry{
 			Text:      d.wordText(p.WordID),
 			WordID:    p.WordID,
 			SyllCount: p.SyllCount,
 			LogProb:   p.Score,
 			Flags:     p.Flags,
 		}
+		tr.recomputeMin(dst, base)
 	}
 	return dst
 }
@@ -505,26 +534,66 @@ func (d *MmapDict) LookupUnigram(wordID uint32) (float32, bool) {
 	return d.wordMeta[wordID].UnigramLogP, true
 }
 
-// LookupBigram returns the bigram log-probability for (prevWordID, wordID) in O(log B) with 0 allocations.
+func (d *MmapDict) initBigramIndex() {
+	n := len(d.bigrams)
+	if n == 0 {
+		return
+	}
+	maxPrev := d.bigrams[n-1].PrevWordID
+	bitsLen := int(maxPrev>>6) + 1
+	has := make([]uint64, bitsLen)
+	// Count unique prevWordIDs to pre-size map cleanly without rehashing.
+	uniquePrev := 0
+	for i := 0; i < n; {
+		prev := d.bigrams[i].PrevWordID
+		uniquePrev++
+		i++
+		for i < n && d.bigrams[i].PrevWordID == prev {
+			i++
+		}
+	}
+	span := make(map[uint32]uint64, uniquePrev)
+	for i := 0; i < n; {
+		prev := d.bigrams[i].PrevWordID
+		start := i
+		i++
+		for i < n && d.bigrams[i].PrevWordID == prev {
+			i++
+		}
+		has[prev>>6] |= 1 << (prev & 63)
+		span[prev] = (uint64(start) << 32) | uint64(i)
+	}
+	d.bigramHas = has
+	d.bigramSpan = span
+}
+
+// LookupBigram returns the bigram log-probability for (prevWordID, wordID) with O(1) miss filtering
+// and bounded per-prevWordID binary search, with 0 hot-path allocations.
 func (d *MmapDict) LookupBigram(prevWordID, wordID uint32) (float32, bool) {
 	n := len(d.bigrams)
 	if n == 0 {
 		return 0, false
 	}
-	lo, hi := 0, n
+	d.bigramOnce.Do(d.initBigramIndex)
+	idx := int(prevWordID >> 6)
+	if idx >= len(d.bigramHas) || (d.bigramHas[idx]&(1<<(prevWordID&63))) == 0 {
+		return 0, false
+	}
+	sp, ok := d.bigramSpan[prevWordID]
+	if !ok {
+		return 0, false
+	}
+	lo := int(sp >> 32)
+	hi := int(uint32(sp))
 	for lo < hi {
 		mid := int(uint(lo+hi) >> 1)
-		b := d.bigrams[mid]
-		if b.PrevWordID < prevWordID || (b.PrevWordID == prevWordID && b.NextWordID < wordID) {
+		nextID := d.bigrams[mid].NextWordID
+		if nextID < wordID {
 			lo = mid + 1
-		} else {
+		} else if nextID > wordID {
 			hi = mid
-		}
-	}
-	if lo < n {
-		b := d.bigrams[lo]
-		if b.PrevWordID == prevWordID && b.NextWordID == wordID {
-			return b.LogProb, true
+		} else {
+			return d.bigrams[mid].LogProb, true
 		}
 	}
 	return 0, false

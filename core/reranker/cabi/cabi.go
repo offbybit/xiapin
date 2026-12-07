@@ -6,10 +6,6 @@ package cabi
 #cgo CFLAGS: -std=c99 -I${SRCDIR}/../../../include
 #include <stdlib.h>
 #include "ime_reranker.h"
-
-static inline void cabi_set_ptr(const char** arr, int idx, const char* ptr) {
-	arr[idx] = ptr;
-}
 */
 import "C"
 
@@ -242,11 +238,11 @@ func (r *Reranker) Rerank(ctx context.Context, req reranker.RerankRequest, dst [
 
 	arena := unsafe.Slice((*byte)(unsafe.Pointer(r.cArena)), r.arenaCap)
 	baseAddr := uintptr(unsafe.Pointer(r.cArena))
+	ptrs := unsafe.Slice((**C.char)(unsafe.Pointer(r.cPtrs)), n)
 
 	off := copySanitized(arena[0:], req.ContextPrefix)
 	for i := 0; i < n; i++ {
-		candPtr := (*C.char)(unsafe.Pointer(baseAddr + uintptr(off)))
-		C.cabi_set_ptr(r.cPtrs, C.int(i), candPtr)
+		ptrs[i] = (*C.char)(unsafe.Pointer(baseAddr + uintptr(off)))
 		off += copySanitized(arena[off:], req.Candidates[i].Text)
 	}
 
