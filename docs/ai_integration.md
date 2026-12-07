@@ -217,7 +217,7 @@ GOPROXY=off go run ./bench/rerank_eval -mode uds_http -uds /tmp/shuangpin_rerank
 
 ## 5. 实测评测与故障注入结果
 
-以下数据均在 `/home/liujie/workspace/shuangpin` 仓库内实测获得（离线模式 `GOPROXY=off`，数据集 `bench/rerank_eval/dataset.json` 共 36 条上下文消歧用例，`timeout_ms=10`，`rerank_weight=2.0`）。
+以下数据均在本仓库内实测获得（离线模式 `GOPROXY=off`，数据集 `bench/rerank_eval/dataset.json` 共 36 条上下文消歧用例，`timeout_ms=10`，`rerank_weight=2.0`）。
 
 ### 5.1 C99 示例桩零堆分配与直连延迟（`make -C examples/dummy_c99 test`）
 

@@ -3,6 +3,7 @@ PKG_CONFIG ?= pkg-config
 ROOT_DIR := ../..
 BRIDGE_LIB := $(ROOT_DIR)/bin/libxiapin.so
 LIB_INSTALL_DIR ?= $(HOME)/.local/lib
+RPATH_FLAGS ?= -Wl,-rpath,'$(LIB_INSTALL_DIR)' -Wl,-rpath,'$$ORIGIN'
 
 FCITX_CFLAGS := $(shell $(PKG_CONFIG) --cflags fcitx 2>/dev/null)
 FCITX_LIBS := $(shell $(PKG_CONFIG) --libs fcitx 2>/dev/null)
@@ -26,7 +27,7 @@ fcitx-xiapin.so: fcitx-xiapin.c $(ROOT_DIR)/include/xiapin_bridge.h $(BRIDGE_LIB
 	$(CC) -std=c99 -O2 -fPIC -shared -Wall -Wextra \
 		-I$(ROOT_DIR)/include $(FCITX_CFLAGS) \
 		-o $@ fcitx-xiapin.c \
-		-L$(ROOT_DIR)/bin -Wl,-rpath,'$(LIB_INSTALL_DIR)' -Wl,-rpath,'$$ORIGIN' \
+		-L$(ROOT_DIR)/bin $(RPATH_FLAGS) \
 		-lxiapin $(FCITX_LIBS)
 
 install: all

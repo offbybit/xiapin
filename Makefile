@@ -11,7 +11,7 @@ ROBERTA_LIB := $(ROBERTA_DIR)/libime_roberta.a
 GPT2_DIR := models/gpt2_c99
 GPT2_LIB := $(GPT2_DIR)/libime_gpt2.a
 
-.PHONY: all build dict test bench cabi roberta gpt2 cbridge cbridge-gpt2 test-cbridge fcitx4 fcitx5 test-cabi mock-server rerank-eval install uninstall clean
+.PHONY: all build dict test bench cabi roberta gpt2 cbridge cbridge-gpt2 test-cbridge fcitx4 fcitx5 test-cabi mock-server rerank-eval install uninstall package clean
 
 all: build
 
@@ -97,8 +97,12 @@ install:
 uninstall:
 	bash scripts/uninstall.sh
 
+package:
+	bash scripts/package.sh
+
 clean:
-	rm -rf $(BIN_DIR)
+	rm -rf $(BIN_DIR) dist
 	$(MAKE) -C $(C99_DIR) clean
 	$(MAKE) -C $(ROBERTA_DIR) clean
 	$(MAKE) -C $(GPT2_DIR) clean
+	$(MAKE) -C frontend/fcitx4 clean

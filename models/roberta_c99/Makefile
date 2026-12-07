@@ -1,6 +1,7 @@
 CC ?= gcc
 AR ?= ar
-CFLAGS := -std=c99 -O3 -march=native -ffast-math -funroll-loops -Wall -Wextra -fPIC -I../../include
+ARCH_FLAGS ?= -march=native
+CFLAGS := -std=c99 -O3 $(ARCH_FLAGS) -ffast-math -funroll-loops -Wall -Wextra -fPIC -I../../include
 LDFLAGS := -lm -lpthread
 WRAP_FLAGS := -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=free
 

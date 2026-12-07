@@ -1,9 +1,13 @@
 # Compiled binaries & build artifacts
 /bin/
+/dist/
 *.o
 *.a
 *.so
 *.test
+*.prof
+*.deb
+*.tar.gz
 
 # Generated dictionary binaries & downloaded external corpora/models
 /data/*.dict

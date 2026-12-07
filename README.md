@@ -12,11 +12,11 @@
   - 内置 7 套双拼方案（微软 `ms`、自然码 `ziranma`、小鹤 `xiaohe`、紫光 `ziguang`、智能 ABC `abc`、中文之星 `zwzx`、拼音加加 `pyjj`），完整支持零声母、分号韵母（`ing`）与单键简拼。
   - DAG 音节切分 + Viterbi Beam Search 整句解码 + 上下文追踪（优先抓取前端 `SurroundingText`，不支持时自动降级为 96 字环形缓冲区）。
 - **紧凑 `mmap` 二进制大词库（`SHPBIND1`）**：
-  - 双数组 Trie + 倒排索引 + 二元语法，支持融合本地系统词库与 [`iDvel/rime-ice`](https://github.com/iDvel/rime-ice)（雾凇拼音，含 `tencent.dict.yaml` 自动注音），**226.5 万词冷启动仅 `2.83 ms`**，逐键解码 **P99 `1.30 ms`**。
+  - 双数组 Trie + 倒排索引 + Bitset 分段索引二元语法，支持融合本地系统词库与 [`iDvel/rime-ice`](https://github.com/iDvel/rime-ice)（雾凇拼音，含 `tencent.dict.yaml` 自动注音），**226.5 万词冷启动仅 `1.93 ms`**，逐键解码 **Mean `0.16 ms` / P99 `0.58 ms`**。
   - 支持从 Fcitx / SunPinyin / IBus / Rime 无损迁移个人词频，内置 WAL+快照本地用户词库（动态调频、自动记忆、快捷键 `Ctrl+Delete` 删词）。
 - **本地 AI 上下文候选重排（防卡顿强制熔断）**：
   - **C99 直连后端（`c_abi`）**：零堆分配 C99 ABI（[`include/ime_reranker.h`](include/ime_reranker.h)），内置两套纯 C99 神经网络推理静态库：
-    - **INT8 中文因果 GPT-2**（[`models/gpt2_c99/`](models/gpt2_c99/)，`56.88 MiB`，AVX2 + 4 线程 OpenMP + 增量最长公共前缀 KV-Cache，单字 KV 命中 **`0.001 ms`**，增量 +2 字 **`1.61 ms`**，2 字 6 路联合概率 **`4.55 ms`**，无 `[SEP]` 句尾偏置）。
+    - **INT8 中文因果 GPT-2**（[`models/gpt2_c99/`](models/gpt2_c99/)，`56.88 MiB`，AVX2 INT8×INT8 + 8 线程单并行域 OpenMP + 增量最长公共前缀 KV-Cache，单字 KV 命中 **`0.001 ms`**，增量 +2 字 **`~1.0 ms`**，2 字 6 路联合概率 **`~1.8 ms`**，36 题上下文消歧评测 **Top-1 `86.1%`**，无 `[SEP]` 句尾偏置）。
     - **4 层中文 RoBERTa**（[`models/roberta_c99/`](models/roberta_c99/)，`33.58 MiB`，纯 C99 AVX2，P50 `2.11 ms`）。
   - **本地 UDS/HTTP 服务后端（`uds_http`）**：极简 JSON 协议，方便外接 ONNX Runtime / `llama.cpp` / 自定义推理进程，详见 [`docs/ai_integration.md`](docs/ai_integration.md)。
   - **硬性防卡顿保护**：支持逐键（`per_key`）与停顿（`pause`）两种触发模式，内置超时熔断与三态断路器（`Closed / Open / HalfOpen`），故障或超时瞬间无感降级回基础排序。
@@ -56,7 +56,34 @@
 
 ---
 
-## 快速开始
+## 发布包安装（推荐）
+
+从 GitHub Releases 下载对应产物（或本地执行 `make package` 生成到 `dist/v0.1.0/`）：
+
+### 方式 1：Debian / Ubuntu / Linux Mint（`.deb`）
+```bash
+sudo apt install ./xiapin_0.1.0_amd64.deb
+
+# 解压词库与 INT8 GPT-2 模型（也可自行源码编译/导出）
+mkdir -p ~/.local/share/shuangpin ~/.config/shuangpin
+tar -xzf xiapin-data-rime-ice-v0.1.0.tar.gz --strip-components=1 -C ~/.local/share/shuangpin --wildcards '*/shuangpin.dict'
+tar -xzf xiapin-model-gpt2-zh-q8-v0.1.0.tar.gz --strip-components=1 -C ~/.local/share/shuangpin --wildcards '*/gpt2_distil_zh_q8.bin'
+cp /usr/share/doc/xiapin/config.example.json ~/.config/shuangpin/config.json
+
+# Fcitx 4 用户重启：fcitx -r（在 fcitx-configtool 添加「虾拼双拼 (XiaPin)」）
+# IBus 用户重启：ibus-daemon -drx && ibus engine xiapin
+```
+
+### 方式 2：通用便携压缩包（`.tar.gz`）
+```bash
+tar -xzf xiapin-v0.1.0-linux-amd64.tar.gz
+cd xiapin-v0.1.0-linux-amd64
+./install.sh --ibus     # 或 --fcitx4 / --all
+```
+
+---
+
+## 从源码编译与开发
 
 ### 1. 编译词库（可选融入 `rime-ice` 现代大词库）
 
