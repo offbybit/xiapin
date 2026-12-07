@@ -1,10 +1,15 @@
+#define _POSIX_C_SOURCE 200809L
+
 #include "../../include/xiapin_bridge.h"
 
+#include <sys/types.h>
+#include <fcitx/fcitx.h>
 #include <fcitx-config/hotkey.h>
 #include <fcitx-utils/utils.h>
 #include <fcitx/candidate.h>
+#include <fcitx/context.h>
+#include <fcitx/frontend.h>
 #include <fcitx/ime.h>
-#include <fcitx/inputcontext.h>
 #include <fcitx/instance.h>
 #include <fcitx/keys.h>
 #include <fcitx/ui.h>
@@ -80,6 +85,7 @@ static void sync_ui_from_engine(FcitxXiaPin* spp) {
 
     FcitxCandidateWordList* candList = FcitxInputStateGetCandidateList(input);
     FcitxCandidateWordReset(candList);
+    FcitxCandidateWordSetChoose(candList, "1234567890");
     int pageSize = spp_engine_get_page_size(spp->handle);
     if (pageSize > 0) {
         FcitxCandidateWordSetPageSize(candList, pageSize);
@@ -90,11 +96,13 @@ static void sync_ui_from_engine(FcitxXiaPin* spp) {
     char cbuf[256];
     for (int i = 0; i < count; i++) {
         spp_engine_copy_page_candidate(spp->handle, i, cbuf, (int)sizeof(cbuf));
+        int* idxPtr = (int*)fcitx_utils_malloc0(sizeof(int));
+        *idxPtr = i;
         FcitxCandidateWord cw;
         memset(&cw, 0, sizeof(cw));
         cw.callback = spp_get_cand_word;
         cw.owner = spp;
-        cw.priv = (void*)(intptr_t)i;
+        cw.priv = idxPtr;
         cw.strWord = strdup(cbuf);
         cw.wordType = (i == cursorIdx) ? MSG_FIRSTCAND : MSG_OTHER;
         FcitxCandidateWordAppend(candList, &cw);
@@ -117,11 +125,11 @@ static INPUT_RETURN_VALUE apply_action(FcitxXiaPin* spp, int action) {
             clear_ui(spp);
             FcitxUIUpdateInputWindow(spp->owner);
         }
-        return IRV_DISPLAY_CANDWORDS;
+        return IRV_DISPLAY_MESSAGE;
     }
     if (action == SPP_ACTION_UPDATE) {
         sync_ui_from_engine(spp);
-        return IRV_DISPLAY_CANDWORDS;
+        return IRV_DISPLAY_MESSAGE;
     }
     if (action == SPP_ACTION_NONE) {
         return IRV_DO_NOTHING;
@@ -131,7 +139,7 @@ static INPUT_RETURN_VALUE apply_action(FcitxXiaPin* spp, int action) {
 
 static INPUT_RETURN_VALUE spp_get_cand_word(void* arg, FcitxCandidateWord* candWord) {
     FcitxXiaPin* spp = (FcitxXiaPin*)arg;
-    int idx = (int)(intptr_t)candWord->priv;
+    int idx = (candWord && candWord->priv) ? *(int*)candWord->priv : 0;
     int act = spp_engine_select_candidate(spp->handle, idx);
     return apply_action(spp, act);
 }
@@ -218,9 +226,7 @@ static void spp_destroy(void* arg) {
     spp_global_shutdown();
 }
 
-FCITX_EXPORT_API FcitxIMClass ime = {
-    .Create = spp_create,
-    .Destroy = spp_destroy
+FCITX_DEFINE_PLUGIN(fcitx_xiapin, ime, FcitxIMClass) = {
+    spp_create,
+    spp_destroy
 };
-
-FCITX_EXPORT_API int ABI_VERSION = FCITX_ABI_VERSION;

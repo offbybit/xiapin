@@ -33,7 +33,8 @@ install: all
 	@mkdir -p "$(LIB_INSTALL_DIR)"
 	install -m 0755 "$(BRIDGE_LIB)" "$(LIB_INSTALL_DIR)/libxiapin.so"
 	@ADDON_LIB_DIR="$$( $(PKG_CONFIG) --variable=libdir fcitx )/fcitx"; \
-	 ADDON_CFG_DIR="$$( $(PKG_CONFIG) --variable=pkgdatadir fcitx )/addon"; \
+	 FCITX_PREFIX="$$( $(PKG_CONFIG) --variable=prefix fcitx )"; \
+	 ADDON_CFG_DIR="$${FCITX_PREFIX:-/usr}/share/fcitx/addon"; \
 	 echo "Install Fcitx4 addon (requires sudo for system Fcitx4 addon dirs):"; \
 	 echo "  sudo install -m 0755 fcitx-xiapin.so $$ADDON_LIB_DIR/fcitx-xiapin.so"; \
 	 echo "  sudo install -m 0644 fcitx-xiapin.conf $$ADDON_CFG_DIR/fcitx-xiapin.conf"; \
