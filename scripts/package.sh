@@ -102,7 +102,7 @@ if [[ "${MODE}" == "--ibus" || "${MODE}" == "--all" ]]; then
   <name>org.freedesktop.IBus.XiaPin</name>
   <description>XiaPin (虾拼) Pure-Go Shuangpin IME with Local AI</description>
   <exec>${LOCAL_BIN}/ibus-engine-shuangpin --ibus</exec>
-  <version>0.1.0</version>
+  <version>__XIAPIN_VERSION__</version>
   <author>XiaPin Contributors</author>
   <license>MIT</license>
   <homepage>https://github.com/xiapin/xiapin</homepage>
@@ -145,6 +145,7 @@ if [[ ! -f "${DATA_DIR}/gpt2_distil_zh_q8.bin" ]]; then
   echo "[xiapin] Note: For local AI reranking, place gpt2_distil_zh_q8.bin into ${DATA_DIR}/gpt2_distil_zh_q8.bin."
 fi
 INSTALL_EOF
+sed -i "s/__XIAPIN_VERSION__/${VERSION}/g" "${TAR_ROOT}/install.sh"
 chmod 0755 "${TAR_ROOT}/install.sh"
 
 TAR_OUT="${DIST_DIR}/xiapin-v${VERSION}-linux-${ARCH}.tar.gz"

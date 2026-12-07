@@ -94,16 +94,16 @@
 
 ### 方式一：下载预编译发行包（推荐，免装 Go/GCC）
 
-从 GitHub Releases 下载对应版本（或本地运行 `make package` 生成至 `dist/v0.1.0/`）：
+从 GitHub Releases 下载对应版本（或本地运行 `make package` 生成至 `dist/v0.1.1/`）：
 
 #### Debian / Ubuntu / Linux Mint（`.deb`）
 ```bash
-sudo apt install ./xiapin_0.1.0_amd64.deb
+sudo apt install ./xiapin_0.1.1_amd64.deb
 
 # 解压 226 万词库与本地 INT8 GPT-2 模型（也支持自行从源码编译/导出）
 mkdir -p ~/.local/share/shuangpin ~/.config/shuangpin
-tar -xzf xiapin-data-rime-ice-v0.1.0.tar.gz --strip-components=1 -C ~/.local/share/shuangpin --wildcards '*/shuangpin.dict'
-tar -xzf xiapin-model-gpt2-zh-q8-v0.1.0.tar.gz --strip-components=1 -C ~/.local/share/shuangpin --wildcards '*/gpt2_distil_zh_q8.bin'
+tar -xzf xiapin-data-rime-ice-v0.1.1.tar.gz --strip-components=1 -C ~/.local/share/shuangpin --wildcards '*/shuangpin.dict'
+tar -xzf xiapin-model-gpt2-zh-q8-v0.1.1.tar.gz --strip-components=1 -C ~/.local/share/shuangpin --wildcards '*/gpt2_distil_zh_q8.bin'
 cp /usr/share/doc/xiapin/config.example.json ~/.config/shuangpin/config.json
 ```
 - **Fcitx 4 用户**：执行 `fcitx -r`，在 `fcitx-configtool` 中添加 **「虾拼 (XiaPin)」**。
@@ -111,8 +111,8 @@ cp /usr/share/doc/xiapin/config.example.json ~/.config/shuangpin/config.json
 
 #### 通用 Linux 便携包（`.tar.gz`）
 ```bash
-tar -xzf xiapin-v0.1.0-linux-amd64.tar.gz
-cd xiapin-v0.1.0-linux-amd64
+tar -xzf xiapin-v0.1.1-linux-amd64.tar.gz
+cd xiapin-v0.1.1-linux-amd64
 ./install.sh --ibus     # 或 --fcitx4 / --all
 ```
 

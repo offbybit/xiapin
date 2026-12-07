@@ -2,6 +2,13 @@
 
 All notable changes to **虾拼 (XiaPin)** are documented in this file.
 
+## [v0.1.1] - 2026-12-07
+
+### Changes
+- Unified IME display name across IBus, Fcitx 4, Fcitx 5, and install/packaging scripts to **虾拼 (XiaPin)**.
+- Refined `README.md` to highlight Linux desktop focus, built-in 7 Shuangpin schemes, and 100% offline zero-network local AI privacy.
+- Dynamic version injection in portable tarball `install.sh`.
+
 ## [v0.1.0] - 2026-12-07
 
 ### Highlights
