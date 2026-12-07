@@ -13,7 +13,7 @@ if [[ -n "${DISPLAY:-}" || -n "${WAYLAND_DISPLAY:-}" ]]; then
     fi
 else
     echo "[ibus] No DISPLAY or WAYLAND_DISPLAY detected in current shell."
-    echo "[ibus] Run the following inside your desktop session to restart IBus with ShuangPingPro:"
+    echo "[ibus] Run the following inside your desktop session to restart IBus with XiaPin (虾拼):"
     echo "  IBUS_COMPONENT_PATH=\"${IBUS_COMPONENT_PATH}\" ibus-daemon -drx"
 fi
 
@@ -22,7 +22,7 @@ cat <<'EOF'
 ========================================================================
 1. Zero-touch per-app verification (no system IM session changes):
    IBUS_COMPONENT_PATH="$HOME/.local/share/ibus/component:/usr/share/ibus/component" ibus-daemon -drx
-   ibus engine ShuangPingPro
+   ibus engine xiapin
    GTK_IM_MODULE=ibus QT_IM_MODULE=ibus XMODIFIERS=@im=ibus <your-app>
 
    (For example: GTK_IM_MODULE=ibus QT_IM_MODULE=ibus XMODIFIERS=@im=ibus gedit)

@@ -1,6 +1,6 @@
-#include "shuangpingpro.h"
+#include "xiapin.h"
 
-#include "../../include/shuangpingpro_bridge.h"
+#include "../../include/xiapin_bridge.h"
 
 #include <fcitx-utils/key.h>
 #include <fcitx/candidatelist.h>
@@ -11,7 +11,7 @@
 #include <string>
 #include <utility>
 
-namespace shuangpingpro {
+namespace xiapin {
 
 namespace {
 
@@ -26,9 +26,9 @@ uint32_t translateFcitx5Mods(fcitx::KeyStates states, bool isRelease) {
     return mods;
 }
 
-class ShuangPingProCandidateWord : public fcitx::CandidateWord {
+class XiaPinCandidateWord : public fcitx::CandidateWord {
 public:
-    ShuangPingProCandidateWord(ShuangPingProState* state, int pageIdx, std::string text)
+    XiaPinCandidateWord(XiaPinState* state, int pageIdx, std::string text)
         : fcitx::CandidateWord(fcitx::Text(std::move(text))),
           state_(state),
           pageIdx_(pageIdx) {}
@@ -40,25 +40,25 @@ public:
     }
 
 private:
-    ShuangPingProState* state_;
+    XiaPinState* state_;
     int pageIdx_;
 };
 
 } // namespace
 
-ShuangPingProState::ShuangPingProState(ShuangPingProEngine* engine, fcitx::InputContext* ic)
+XiaPinState::XiaPinState(XiaPinEngine* engine, fcitx::InputContext* ic)
     : engine_(engine), ic_(ic) {
     handle_ = spp_engine_create();
 }
 
-ShuangPingProState::~ShuangPingProState() {
+XiaPinState::~XiaPinState() {
     if (handle_ != 0) {
         spp_engine_destroy(handle_);
         handle_ = 0;
     }
 }
 
-void ShuangPingProState::syncSurrounding() {
+void XiaPinState::syncSurrounding() {
     if (!ic_ || handle_ == 0) {
         return;
     }
@@ -75,7 +75,7 @@ void ShuangPingProState::syncSurrounding() {
     }
 }
 
-void ShuangPingProState::activate() {
+void XiaPinState::activate() {
     if (handle_ == 0) {
         handle_ = spp_engine_create();
     }
@@ -85,27 +85,27 @@ void ShuangPingProState::activate() {
     }
 }
 
-void ShuangPingProState::deactivate() {
+void XiaPinState::deactivate() {
     if (handle_ != 0) {
         spp_engine_focus_out(handle_);
     }
     clearUI();
 }
 
-void ShuangPingProState::reset() {
+void XiaPinState::reset() {
     if (handle_ != 0) {
         spp_engine_reset(handle_);
     }
     clearUI();
 }
 
-void ShuangPingProState::reloadConfig() {
+void XiaPinState::reloadConfig() {
     if (handle_ != 0) {
         spp_engine_reload_config(handle_);
     }
 }
 
-void ShuangPingProState::keyEvent(fcitx::KeyEvent& keyEvent) {
+void XiaPinState::keyEvent(fcitx::KeyEvent& keyEvent) {
     if (handle_ == 0) {
         return;
     }
@@ -119,7 +119,7 @@ void ShuangPingProState::keyEvent(fcitx::KeyEvent& keyEvent) {
     applyAction(act);
 }
 
-void ShuangPingProState::selectCandidate(int pageIndex) {
+void XiaPinState::selectCandidate(int pageIndex) {
     if (handle_ == 0) {
         return;
     }
@@ -127,7 +127,7 @@ void ShuangPingProState::selectCandidate(int pageIndex) {
     applyAction(act);
 }
 
-void ShuangPingProState::applyAction(int action) {
+void XiaPinState::applyAction(int action) {
     if (!ic_) {
         return;
     }
@@ -149,7 +149,7 @@ void ShuangPingProState::applyAction(int action) {
     }
 }
 
-void ShuangPingProState::clearUI() {
+void XiaPinState::clearUI() {
     if (!ic_) {
         return;
     }
@@ -158,7 +158,7 @@ void ShuangPingProState::clearUI() {
     ic_->updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);
 }
 
-void ShuangPingProState::updateUI() {
+void XiaPinState::updateUI() {
     if (!ic_ || handle_ == 0) {
         return;
     }
@@ -188,7 +188,7 @@ void ShuangPingProState::updateUI() {
         for (int i = 0; i < count; i++) {
             int clen = spp_engine_copy_page_candidate(handle_, i, cbuf, static_cast<int>(sizeof(cbuf)));
             std::string label = std::to_string(i + 1) + ". ";
-            candList->append<ShuangPingProCandidateWord>(
+            candList->append<XiaPinCandidateWord>(
                 this, i, std::string(cbuf, clen > 0 ? static_cast<size_t>(clen) : 0));
             candList->setLabel(i, fcitx::Text(label));
         }
@@ -204,54 +204,54 @@ void ShuangPingProState::updateUI() {
     ic_->updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);
 }
 
-ShuangPingProEngine::ShuangPingProEngine(fcitx::Instance* instance)
+XiaPinEngine::XiaPinEngine(fcitx::Instance* instance)
     : instance_(instance),
       factory_([this](fcitx::InputContext& ic) {
-          return new ShuangPingProState(this, &ic);
+          return new XiaPinState(this, &ic);
       }) {
     spp_global_init("", "", "");
-    instance_->inputContextManager().registerProperty("shuangpingproState", &factory_);
+    instance_->inputContextManager().registerProperty("xiapinState", &factory_);
 }
 
-ShuangPingProEngine::~ShuangPingProEngine() {
+XiaPinEngine::~XiaPinEngine() {
     spp_global_shutdown();
 }
 
-void ShuangPingProEngine::activate(const fcitx::InputMethodEntry&, fcitx::InputContextEvent& event) {
+void XiaPinEngine::activate(const fcitx::InputMethodEntry&, fcitx::InputContextEvent& event) {
     auto* state = event.inputContext()->propertyFor(&factory_);
     state->activate();
 }
 
-void ShuangPingProEngine::deactivate(const fcitx::InputMethodEntry&, fcitx::InputContextEvent& event) {
+void XiaPinEngine::deactivate(const fcitx::InputMethodEntry&, fcitx::InputContextEvent& event) {
     auto* state = event.inputContext()->propertyFor(&factory_);
     state->deactivate();
 }
 
-void ShuangPingProEngine::keyEvent(const fcitx::InputMethodEntry&, fcitx::KeyEvent& keyEvent) {
+void XiaPinEngine::keyEvent(const fcitx::InputMethodEntry&, fcitx::KeyEvent& keyEvent) {
     auto* state = keyEvent.inputContext()->propertyFor(&factory_);
     state->keyEvent(keyEvent);
 }
 
-void ShuangPingProEngine::reset(const fcitx::InputMethodEntry&, fcitx::InputContextEvent& event) {
+void XiaPinEngine::reset(const fcitx::InputMethodEntry&, fcitx::InputContextEvent& event) {
     auto* state = event.inputContext()->propertyFor(&factory_);
     state->reset();
 }
 
-void ShuangPingProEngine::reloadConfig() {
+void XiaPinEngine::reloadConfig() {
     instance_->inputContextManager().foreach([this](fcitx::InputContext* ic) {
         ic->propertyFor(&factory_)->reloadConfig();
         return true;
     });
 }
 
-std::string ShuangPingProEngine::subMode(const fcitx::InputMethodEntry&, fcitx::InputContext&) {
-    return "ShuangPingPro";
+std::string XiaPinEngine::subMode(const fcitx::InputMethodEntry&, fcitx::InputContext&) {
+    return "虾拼";
 }
 
-std::string ShuangPingProEngine::subModeLabelImpl(const fcitx::InputMethodEntry&, fcitx::InputContext&) {
-    return "Pro";
+std::string XiaPinEngine::subModeLabelImpl(const fcitx::InputMethodEntry&, fcitx::InputContext&) {
+    return "虾";
 }
 
-} // namespace shuangpingpro
+} // namespace xiapin
 
-FCITX_ADDON_FACTORY(shuangpingpro::ShuangPingProFactory)
+FCITX_ADDON_FACTORY(xiapin::XiaPinFactory)

@@ -1,7 +1,7 @@
 CC ?= gcc
 PKG_CONFIG ?= pkg-config
 ROOT_DIR := ../..
-BRIDGE_LIB := $(ROOT_DIR)/bin/libshuangpingpro.so
+BRIDGE_LIB := $(ROOT_DIR)/bin/libxiapin.so
 LIB_INSTALL_DIR ?= $(HOME)/.local/lib
 
 FCITX_CFLAGS := $(shell $(PKG_CONFIG) --cflags fcitx 2>/dev/null)
@@ -9,7 +9,7 @@ FCITX_LIBS := $(shell $(PKG_CONFIG) --libs fcitx 2>/dev/null)
 
 .PHONY: all check-deps install uninstall clean
 
-all: check-deps fcitx-shuangpingpro.so
+all: check-deps fcitx-xiapin.so
 
 check-deps:
 	@if ! $(PKG_CONFIG) --exists fcitx; then \
@@ -22,22 +22,22 @@ check-deps:
 		exit 1; \
 	fi
 
-fcitx-shuangpingpro.so: fcitx-shuangpingpro.c $(ROOT_DIR)/include/shuangpingpro_bridge.h $(BRIDGE_LIB)
+fcitx-xiapin.so: fcitx-xiapin.c $(ROOT_DIR)/include/xiapin_bridge.h $(BRIDGE_LIB)
 	$(CC) -std=c99 -O2 -fPIC -shared -Wall -Wextra \
 		-I$(ROOT_DIR)/include $(FCITX_CFLAGS) \
-		-o $@ fcitx-shuangpingpro.c \
+		-o $@ fcitx-xiapin.c \
 		-L$(ROOT_DIR)/bin -Wl,-rpath,'$(LIB_INSTALL_DIR)' -Wl,-rpath,'$$ORIGIN' \
-		-lshuangpingpro $(FCITX_LIBS)
+		-lxiapin $(FCITX_LIBS)
 
 install: all
 	@mkdir -p "$(LIB_INSTALL_DIR)"
-	install -m 0755 "$(BRIDGE_LIB)" "$(LIB_INSTALL_DIR)/libshuangpingpro.so"
+	install -m 0755 "$(BRIDGE_LIB)" "$(LIB_INSTALL_DIR)/libxiapin.so"
 	@ADDON_LIB_DIR="$$( $(PKG_CONFIG) --variable=libdir fcitx )/fcitx"; \
 	 ADDON_CFG_DIR="$$( $(PKG_CONFIG) --variable=pkgdatadir fcitx )/addon"; \
 	 echo "Install Fcitx4 addon (requires sudo for system Fcitx4 addon dirs):"; \
-	 echo "  sudo install -m 0755 fcitx-shuangpingpro.so $$ADDON_LIB_DIR/fcitx-shuangpingpro.so"; \
-	 echo "  sudo install -m 0644 fcitx-shuangpingpro.conf $$ADDON_CFG_DIR/fcitx-shuangpingpro.conf"; \
+	 echo "  sudo install -m 0755 fcitx-xiapin.so $$ADDON_LIB_DIR/fcitx-xiapin.so"; \
+	 echo "  sudo install -m 0644 fcitx-xiapin.conf $$ADDON_CFG_DIR/fcitx-xiapin.conf"; \
 	 echo "Then run: fcitx -r"
 
 clean:
-	rm -f fcitx-shuangpingpro.so
+	rm -f fcitx-xiapin.so

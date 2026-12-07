@@ -331,7 +331,7 @@ func TestIBusXMLAndNonDestructiveInstallUninstall(t *testing.T) {
 		t.Errorf("installed binary missing or not executable at %s: %v", installedBin, err)
 	}
 
-	xmlPath := filepath.Join(fakeHome, ".local", "share", "ibus", "component", "shuangpingpro.xml")
+	xmlPath := filepath.Join(fakeHome, ".local", "share", "ibus", "component", "xiapin.xml")
 	xmlBytes, err := os.ReadFile(xmlPath)
 	if err != nil {
 		t.Fatalf("missing installed component XML %s: %v", xmlPath, err)
@@ -349,13 +349,13 @@ func TestIBusXMLAndNonDestructiveInstallUninstall(t *testing.T) {
 		} `xml:"engines"`
 	}
 	if err := xml.Unmarshal(xmlBytes, &comp); err != nil {
-		t.Fatalf("invalid shuangpingpro.xml: %v\n%s", err, string(xmlBytes))
+		t.Fatalf("invalid xiapin.xml: %v\n%s", err, string(xmlBytes))
 	}
 	if !strings.Contains(comp.Exec, "ibus-engine-shuangpin") {
-		t.Errorf("shuangpingpro.xml <exec> = %q, expected ibus-engine-shuangpin", comp.Exec)
+		t.Errorf("xiapin.xml <exec> = %q, expected ibus-engine-shuangpin", comp.Exec)
 	}
-	if len(comp.Engines.Engine) == 0 || comp.Engines.Engine[0].Name != "ShuangPingPro" {
-		t.Errorf("shuangpingpro.xml missing ShuangPingPro engine entry: %+v", comp.Engines.Engine)
+	if len(comp.Engines.Engine) == 0 || comp.Engines.Engine[0].Name != "xiapin" {
+		t.Errorf("xiapin.xml missing xiapin engine entry: %+v", comp.Engines.Engine)
 	}
 
 	for _, p := range preserved {
@@ -472,8 +472,8 @@ func TestIBusDBusWireAndSurroundingTextHook(t *testing.T) {
 		}
 	}()
 
-	// Wait for org.freedesktop.IBus.ShuangPingPro on the private bus.
-	const serviceName = "org.freedesktop.IBus.ShuangPingPro"
+	// Wait for org.freedesktop.IBus.XiaPin on the private bus.
+	const serviceName = "org.freedesktop.IBus.XiaPin"
 	registered := false
 	deadline = time.Now().Add(4 * time.Second)
 	for time.Now().Before(deadline) {
@@ -498,7 +498,7 @@ func TestIBusDBusWireAndSurroundingTextHook(t *testing.T) {
 	// CreateEngine via IBus Factory.
 	var enginePath dbus.ObjectPath
 	factoryObj := clientConn.Object(serviceName, "/org/freedesktop/IBus/Factory")
-	if err := factoryObj.Call("org.freedesktop.IBus.Factory.CreateEngine", 0, "ShuangPingPro").Store(&enginePath); err != nil {
+	if err := factoryObj.Call("org.freedesktop.IBus.Factory.CreateEngine", 0, "xiapin").Store(&enginePath); err != nil {
 		t.Fatalf("Factory.CreateEngine: %v", err)
 	}
 	if enginePath == "" {

@@ -18,7 +18,7 @@ import (
 
 const (
 	// BusServiceName is the well-known D-Bus name owned by this component on the IBus private bus.
-	BusServiceName = "org.freedesktop.IBus.ShuangPingPro"
+	BusServiceName = "org.freedesktop.IBus.XiaPin"
 
 	ibusDaemonService = "org.freedesktop.IBus"
 	ibusDaemonPath    = dbus.ObjectPath("/org/freedesktop/IBus")

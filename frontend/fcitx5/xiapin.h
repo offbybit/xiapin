@@ -1,5 +1,5 @@
-#ifndef SHUANGPINGPRO_FCITX5_H
-#define SHUANGPINGPRO_FCITX5_H
+#ifndef XIAPIN_FCITX5_H
+#define XIAPIN_FCITX5_H
 
 #include <fcitx/addonfactory.h>
 #include <fcitx/addonmanager.h>
@@ -10,14 +10,14 @@
 #include <cstdint>
 #include <memory>
 
-namespace shuangpingpro {
+namespace xiapin {
 
-class ShuangPingProEngine;
+class XiaPinEngine;
 
-class ShuangPingProState : public fcitx::InputContextProperty {
+class XiaPinState : public fcitx::InputContextProperty {
 public:
-    ShuangPingProState(ShuangPingProEngine* engine, fcitx::InputContext* ic);
-    ~ShuangPingProState() override;
+    XiaPinState(XiaPinEngine* engine, fcitx::InputContext* ic);
+    ~XiaPinState() override;
 
     void keyEvent(fcitx::KeyEvent& keyEvent);
     void selectCandidate(int pageIndex);
@@ -32,15 +32,15 @@ private:
     void updateUI();
     void clearUI();
 
-    ShuangPingProEngine* engine_;
+    XiaPinEngine* engine_;
     fcitx::InputContext* ic_;
     uint64_t handle_{0};
 };
 
-class ShuangPingProEngine : public fcitx::InputMethodEngineV2 {
+class XiaPinEngine : public fcitx::InputMethodEngineV2 {
 public:
-    explicit ShuangPingProEngine(fcitx::Instance* instance);
-    ~ShuangPingProEngine() override;
+    explicit XiaPinEngine(fcitx::Instance* instance);
+    ~XiaPinEngine() override;
 
     void activate(const fcitx::InputMethodEntry& entry, fcitx::InputContextEvent& event) override;
     void deactivate(const fcitx::InputMethodEntry& entry, fcitx::InputContextEvent& event) override;
@@ -54,16 +54,16 @@ public:
 
 private:
     fcitx::Instance* instance_;
-    fcitx::FactoryFor<ShuangPingProState> factory_;
+    fcitx::FactoryFor<XiaPinState> factory_;
 };
 
-class ShuangPingProFactory : public fcitx::AddonFactory {
+class XiaPinFactory : public fcitx::AddonFactory {
 public:
     fcitx::AddonInstance* create(fcitx::AddonManager* manager) override {
-        return new ShuangPingProEngine(manager->instance());
+        return new XiaPinEngine(manager->instance());
     }
 };
 
-} // namespace shuangpingpro
+} // namespace xiapin
 
-#endif // SHUANGPINGPRO_FCITX5_H
+#endif // XIAPIN_FCITX5_H

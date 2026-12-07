@@ -49,13 +49,13 @@ gpt2: $(BIN_DIR) $(GPT2_LIB)
 	CGO_LDFLAGS="$(CURDIR)/$(GPT2_LIB) -fopenmp -lm -lpthread" CGO_ENABLED=1 go build -tags "cabi cabi_custom" -o $(BIN_DIR)/ibus-engine-shuangpin ./frontend/ibus/cmd/ibus-engine-shuangpin
 
 cbridge: $(BIN_DIR)
-	CGO_ENABLED=1 go build -buildmode=c-shared -o $(BIN_DIR)/libshuangpingpro.so ./frontend/cbridge
+	CGO_ENABLED=1 go build -buildmode=c-shared -o $(BIN_DIR)/libxiapin.so ./frontend/cbridge
 
 cbridge-gpt2: $(BIN_DIR) $(GPT2_LIB)
-	CGO_LDFLAGS="$(CURDIR)/$(GPT2_LIB) -fopenmp -lm -lpthread" CGO_ENABLED=1 go build -buildmode=c-shared -tags "cabi cabi_custom" -o $(BIN_DIR)/libshuangpingpro.so ./frontend/cbridge
+	CGO_LDFLAGS="$(CURDIR)/$(GPT2_LIB) -fopenmp -lm -lpthread" CGO_ENABLED=1 go build -buildmode=c-shared -tags "cabi cabi_custom" -o $(BIN_DIR)/libxiapin.so ./frontend/cbridge
 
 test-cbridge: cbridge-gpt2
-	cc -std=c99 -O2 -Wall -Wextra -Iinclude -o $(BIN_DIR)/test_cbridge frontend/cbridge/test_bridge.c -L$(BIN_DIR) -Wl,-rpath,'$$ORIGIN' -lshuangpingpro
+	cc -std=c99 -O2 -Wall -Wextra -Iinclude -o $(BIN_DIR)/test_cbridge frontend/cbridge/test_bridge.c -L$(BIN_DIR) -Wl,-rpath,'$$ORIGIN' -lxiapin
 	@test -f $(DICT_FILE) || $(MAKE) dict
 	./$(BIN_DIR)/test_cbridge $(DICT_FILE) /tmp/spp-cbridge-test-userdb
 	rm -rf /tmp/spp-cbridge-test-userdb

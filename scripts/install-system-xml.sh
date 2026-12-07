@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-TARGET_XML="/usr/share/ibus/component/shuangpingpro.xml"
+TARGET_XML="/usr/share/ibus/component/xiapin.xml"
 EXEC_BIN="${HOME}/.local/bin/ibus-engine-shuangpin"
 APPLY=false
 
@@ -25,25 +25,25 @@ done
 XML_CONTENT=$(cat <<EOF
 <?xml version="1.0" encoding="utf-8"?>
 <component>
-	<name>org.freedesktop.IBus.ShuangPingPro</name>
-	<description>ShuangPingPro - Pure-Go Chinese Shuangpin Input Method</description>
+	<name>org.freedesktop.IBus.XiaPin</name>
+	<description>XiaPin (虾拼) - Pure-Go Chinese Shuangpin Input Method with Local AI</description>
 	<exec>${EXEC_BIN} --ibus</exec>
 	<version>0.1.0</version>
-	<author>ShuangPingPro</author>
+	<author>XiaPin</author>
 	<license>MIT</license>
-	<homepage>https://github.com/local/shuangpin</homepage>
-	<textdomain>shuangpingpro</textdomain>
+	<homepage>https://github.com/local/xiapin</homepage>
+	<textdomain>xiapin</textdomain>
 	<engines>
 		<engine>
-			<name>ShuangPingPro</name>
+			<name>xiapin</name>
 			<language>zh</language>
 			<license>MIT</license>
-			<author>ShuangPingPro</author>
+			<author>XiaPin</author>
 			<layout>us</layout>
-			<longname>ShuangPingPro (双拼Pro)</longname>
-			<description>ShuangPingPro - Pure-Go Chinese Shuangpin Input Method</description>
+			<longname>虾拼双拼 (XiaPin)</longname>
+			<description>XiaPin (虾拼) - Pure-Go Chinese Shuangpin Input Method with Local AI</description>
 			<rank>99</rank>
-			<symbol>Pro</symbol>
+			<symbol>虾</symbol>
 			<icon_prop_key>InputMode</icon_prop_key>
 		</engine>
 	</engines>

@@ -1,4 +1,4 @@
-#include "../../include/shuangpingpro_bridge.h"
+#include "../../include/xiapin_bridge.h"
 
 #include <fcitx-config/hotkey.h>
 #include <fcitx-utils/utils.h>
@@ -13,10 +13,10 @@
 #include <stdlib.h>
 #include <string.h>
 
-typedef struct _FcitxShuangPingPro {
+typedef struct _FcitxXiaPin {
     FcitxInstance* owner;
     uint64_t handle;
-} FcitxShuangPingPro;
+} FcitxXiaPin;
 
 static uint32_t translate_fcitx4_mods(unsigned int state) {
     uint32_t mods = 0;
@@ -28,7 +28,7 @@ static uint32_t translate_fcitx4_mods(unsigned int state) {
     return mods;
 }
 
-static void sync_surrounding_text(FcitxShuangPingPro* spp) {
+static void sync_surrounding_text(FcitxXiaPin* spp) {
     FcitxInputContext* ic = FcitxInstanceGetCurrentIC(spp->owner);
     if (!ic) {
         return;
@@ -44,7 +44,7 @@ static void sync_surrounding_text(FcitxShuangPingPro* spp) {
     }
 }
 
-static void clear_ui(FcitxShuangPingPro* spp) {
+static void clear_ui(FcitxXiaPin* spp) {
     FcitxInputState* input = FcitxInstanceGetInputState(spp->owner);
     FcitxInstanceCleanInputWindow(spp->owner);
     FcitxMessagesSetMessageCount(FcitxInputStateGetClientPreedit(input), 0);
@@ -54,7 +54,7 @@ static void clear_ui(FcitxShuangPingPro* spp) {
 
 static INPUT_RETURN_VALUE spp_get_cand_word(void* arg, FcitxCandidateWord* candWord);
 
-static void sync_ui_from_engine(FcitxShuangPingPro* spp) {
+static void sync_ui_from_engine(FcitxXiaPin* spp) {
     FcitxInputState* input = FcitxInstanceGetInputState(spp->owner);
     FcitxInstanceCleanInputWindow(spp->owner);
 
@@ -103,7 +103,7 @@ static void sync_ui_from_engine(FcitxShuangPingPro* spp) {
     FcitxUIUpdateInputWindow(spp->owner);
 }
 
-static INPUT_RETURN_VALUE apply_action(FcitxShuangPingPro* spp, int action) {
+static INPUT_RETURN_VALUE apply_action(FcitxXiaPin* spp, int action) {
     if (action == SPP_ACTION_COMMIT) {
         char commitBuf[1024];
         int clen = spp_engine_copy_commit_text(spp->handle, commitBuf, (int)sizeof(commitBuf));
@@ -130,27 +130,27 @@ static INPUT_RETURN_VALUE apply_action(FcitxShuangPingPro* spp, int action) {
 }
 
 static INPUT_RETURN_VALUE spp_get_cand_word(void* arg, FcitxCandidateWord* candWord) {
-    FcitxShuangPingPro* spp = (FcitxShuangPingPro*)arg;
+    FcitxXiaPin* spp = (FcitxXiaPin*)arg;
     int idx = (int)(intptr_t)candWord->priv;
     int act = spp_engine_select_candidate(spp->handle, idx);
     return apply_action(spp, act);
 }
 
 static boolean spp_init_cb(void* arg) {
-    FcitxShuangPingPro* spp = (FcitxShuangPingPro*)arg;
+    FcitxXiaPin* spp = (FcitxXiaPin*)arg;
     FcitxInstanceSetContext(spp->owner, CONTEXT_IM_KEYBOARD_LAYOUT, "us");
     spp_engine_focus_in(spp->handle, "fcitx4");
     return true;
 }
 
 static void spp_reset_cb(void* arg) {
-    FcitxShuangPingPro* spp = (FcitxShuangPingPro*)arg;
+    FcitxXiaPin* spp = (FcitxXiaPin*)arg;
     spp_engine_reset(spp->handle);
     clear_ui(spp);
 }
 
 static INPUT_RETURN_VALUE spp_do_input_cb(void* arg, FcitxKeySym sym, unsigned int state) {
-    FcitxShuangPingPro* spp = (FcitxShuangPingPro*)arg;
+    FcitxXiaPin* spp = (FcitxXiaPin*)arg;
     sync_surrounding_text(spp);
     uint32_t mods = translate_fcitx4_mods(state);
     int act = spp_engine_process_key(spp->handle, (uint32_t)sym, 0, mods);
@@ -158,7 +158,7 @@ static INPUT_RETURN_VALUE spp_do_input_cb(void* arg, FcitxKeySym sym, unsigned i
 }
 
 static INPUT_RETURN_VALUE spp_get_cand_words_cb(void* arg) {
-    FcitxShuangPingPro* spp = (FcitxShuangPingPro*)arg;
+    FcitxXiaPin* spp = (FcitxXiaPin*)arg;
     sync_ui_from_engine(spp);
     return IRV_DISPLAY_CANDWORDS;
 }
@@ -168,7 +168,7 @@ static void spp_save_cb(void* arg) {
 }
 
 static void spp_reload_config_cb(void* arg) {
-    FcitxShuangPingPro* spp = (FcitxShuangPingPro*)arg;
+    FcitxXiaPin* spp = (FcitxXiaPin*)arg;
     spp_engine_reload_config(spp->handle);
 }
 
@@ -181,15 +181,15 @@ static void* spp_create(FcitxInstance* instance) {
         return NULL;
     }
 
-    FcitxShuangPingPro* spp = (FcitxShuangPingPro*)fcitx_utils_malloc0(sizeof(FcitxShuangPingPro));
+    FcitxXiaPin* spp = (FcitxXiaPin*)fcitx_utils_malloc0(sizeof(FcitxXiaPin));
     spp->owner = instance;
     spp->handle = handle;
 
     FcitxInstanceRegisterIM(
         instance,
         spp,
-        "shuangpingpro",
-        "ShuangPingPro (双拼Pro)",
+        "xiapin",
+        "虾拼双拼 (XiaPin)",
         "shuangpin",
         spp_init_cb,
         spp_reset_cb,
@@ -206,7 +206,7 @@ static void* spp_create(FcitxInstance* instance) {
 }
 
 static void spp_destroy(void* arg) {
-    FcitxShuangPingPro* spp = (FcitxShuangPingPro*)arg;
+    FcitxXiaPin* spp = (FcitxXiaPin*)arg;
     if (!spp) {
         return;
     }

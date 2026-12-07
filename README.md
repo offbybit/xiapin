@@ -1,4 +1,6 @@
-# ShuangPingPro (双拼Pro)
+# 虾拼 (XiaPin) 🦐
+
+> 你只管“虾拼”，选词交给 226 万词库和本地 AI 救场。
 
 一款从零用 **Golang + 纯 C99** 打造的高性能 Linux 中文双拼输入法，支持 **IBus / Fcitx4 / Fcitx5** 三大框架，内置 **226 万词 `mmap` 现代大词库** 与 **纯 C99 INT8 本地单向因果 GPT-2 候选重排引擎（带增量 KV-Cache，零 Python / 零 PyTorch / 零 ONNX 依赖）**。
 
@@ -20,8 +22,8 @@
   - **硬性防卡顿保护**：支持逐键（`per_key`）与停顿（`pause`）两种触发模式，内置超时熔断与三态断路器（`Closed / Open / HalfOpen`），故障或超时瞬间无感降级回基础排序。
 - **三大 Linux 输入法框架全支持**：
   - **IBus**：纯 Go 直接实现 `org.freedesktop.IBus.Engine`（[`frontend/ibus/`](frontend/ibus/)），支持共存式一键安装。
-  - **Fcitx 4**：极薄 C99 插件（[`frontend/fcitx4/`](frontend/fcitx4/)）进程内直调 `libshuangpingpro.so`。
-  - **Fcitx 5**：极薄 C++17 `InputMethodEngineV2` 插件（[`frontend/fcitx5/`](frontend/fcitx5/)）进程内直调 `libshuangpingpro.so`。
+  - **Fcitx 4**：极薄 C99 插件（[`frontend/fcitx4/`](frontend/fcitx4/)）进程内直调 `libxiapin.so`。
+  - **Fcitx 5**：极薄 C++17 `InputMethodEngineV2` 插件（[`frontend/fcitx5/`](frontend/fcitx5/)）进程内直调 `libxiapin.so`。
 
 ---
 
@@ -33,10 +35,10 @@
 ├── core/                 # 纯 Go 零依赖核心（shuangpin / decoder / dict / userdb / context / reranker）
 ├── frontend/
 │   ├── ibus/             # 纯 Go IBus Engine 前端
-│   ├── cbridge/          # 公共 C-Shared 桥接库 (libshuangpingpro.so)
+│   ├── cbridge/          # 公共 C-Shared 桥接库 (libxiapin.so)
 │   ├── fcitx4/           # Fcitx 4 C99 插件壳
 │   └── fcitx5/           # Fcitx 5 C++17 插件壳
-├── include/              # 公共 C99 ABI 头文件 (ime_reranker.h, shuangpingpro_bridge.h)
+├── include/              # 公共 C99 ABI 头文件 (ime_reranker.h, xiapin_bridge.h)
 ├── models/
 │   ├── gpt2_c99/         # 纯 C99 INT8 GPT-2 推理引擎（AVX2 + OpenMP + 增量 KV-Cache）
 │   └── roberta_c99/      # 纯 C99 4 层 RoBERTa 推理引擎
@@ -91,7 +93,7 @@ install -Dm644 data/models/gpt2_distil_zh_q8.bin ~/.local/share/shuangpin/gpt2_d
 make gpt2
 make install
 ./scripts/restart-ibus.sh
-ibus engine ShuangPingPro
+ibus engine xiapin
 ```
 
 #### B. Fcitx 4
@@ -110,7 +112,7 @@ sudo apt install libfcitx5core-dev cmake
 
 make fcitx5
 sudo cmake --install frontend/fcitx5/build
-install -Dm755 bin/libshuangpingpro.so ~/.local/lib/libshuangpingpro.so
+install -Dm755 bin/libxiapin.so ~/.local/lib/libxiapin.so
 fcitx5 -r
 ```
 

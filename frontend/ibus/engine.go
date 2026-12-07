@@ -761,27 +761,27 @@ func buildInputModeProp(mode core.InputMode) IBusProperty {
 		return NewIBusProperty(
 			"InputMode",
 			IBusPropTypeToggle,
-			"ShuangPingPro · 英文模式",
+			"虾拼 · 英文模式",
 			"",
-			"ShuangPingPro 切换中/英文输入 (Shift / Ctrl+Space)",
+			"虾拼 切换中/英文输入 (Shift / Ctrl+Space)",
 			true,
 			true,
 			IBusPropStateUnchecked,
 			NewIBusPropList(),
-			"Pro英",
+			"虾英",
 		)
 	}
 	return NewIBusProperty(
 		"InputMode",
 		IBusPropTypeToggle,
-		"ShuangPingPro · 中文模式",
+		"虾拼 · 中文模式",
 		"",
-		"ShuangPingPro 切换中/英文输入 (Shift / Ctrl+Space)",
+		"虾拼 切换中/英文输入 (Shift / Ctrl+Space)",
 		true,
 		true,
 		IBusPropStateChecked,
 		NewIBusPropList(),
-		"Pro中",
+		"虾中",
 	)
 }
 
@@ -858,14 +858,14 @@ func buildSchemeMenuProp(activeScheme string) IBusProperty {
 	return NewIBusProperty(
 		"ShuangpinScheme",
 		IBusPropTypeMenu,
-		"ShuangPingPro 方案: "+activeLabel,
+		"虾拼方案: "+activeLabel,
 		"",
-		"选择 ShuangPingPro 双拼方案",
+		"选择虾拼双拼方案",
 		true,
 		true,
 		IBusPropStateUnchecked,
 		NewIBusPropList(sub...),
-		"Pro",
+		"虾",
 	)
 }
 

@@ -203,7 +203,7 @@ func TestFactoryAndActiveSurroundingProperty(t *testing.T) {
 		t.Fatalf("Factory.Export() error: %v", err)
 	}
 
-	path, derr := f.CreateEngine("ShuangPingPro")
+	path, derr := f.CreateEngine("xiapin")
 	if derr != nil {
 		t.Fatalf("CreateEngine() error: %v", derr)
 	}

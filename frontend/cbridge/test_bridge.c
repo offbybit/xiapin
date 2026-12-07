@@ -1,4 +1,4 @@
-#include "../../include/shuangpingpro_bridge.h"
+#include "../../include/xiapin_bridge.h"
 
 #include <stdio.h>
 #include <string.h>

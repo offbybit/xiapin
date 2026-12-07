@@ -1,5 +1,5 @@
-#ifndef SHUANGPINGPRO_BRIDGE_H
-#define SHUANGPINGPRO_BRIDGE_H
+#ifndef XIAPIN_BRIDGE_H
+#define XIAPIN_BRIDGE_H
 
 #include <stdint.h>
 
@@ -81,4 +81,4 @@ int spp_engine_copy_page_candidate(uint64_t handle, int idx_in_page, char* buf, 
 }
 #endif
 
-#endif /* SHUANGPINGPRO_BRIDGE_H */
+#endif /* XIAPIN_BRIDGE_H */

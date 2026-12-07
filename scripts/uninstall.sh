@@ -11,6 +11,7 @@ FILES=(
     "${HOME}/.local/bin/ime-cli"
     "${HOME}/.local/bin/dictbuild"
     "${HOME}/.local/bin/migrate"
+    "${HOME}/.local/share/ibus/component/xiapin.xml"
     "${HOME}/.local/share/ibus/component/shuangpingpro.xml"
     "${HOME}/.local/share/ibus/component/shuangpin.xml"
     "${HOME}/.local/share/shuangpin/shuangpin.dict"
