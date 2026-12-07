@@ -1,80 +1,128 @@
 # 虾拼 (XiaPin) 🦐
 
-> 你只管“虾拼”，选词交给 226 万词库和本地 AI 救场。
+> 你只管“虾拼”，选词交给 **226 万词库** 和 **本地 INT8 GPT-2** 救场。
 
-一款从零用 **Golang + 纯 C99** 打造的高性能 Linux 中文双拼输入法，支持 **IBus / Fcitx4 / Fcitx5** 三大框架，内置 **226 万词 `mmap` 现代大词库** 与 **纯 C99 INT8 本地单向因果 GPT-2 候选重排引擎（带增量 KV-Cache，零 Python / 零 PyTorch / 零 ONNX 依赖）**。
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Go](https://img.shields.io/badge/Core-Pure%20Go-00ADD8.svg)](core/)
+[![C99](https://img.shields.io/badge/AI%20Engine-Pure%20C99%20AVX2%20INT8-orange.svg)](models/gpt2_c99/)
+[![Linux](https://img.shields.io/badge/Linux-IBus%20%7C%20Fcitx4%20%7C%20Fcitx5-green.svg)](#安装指南)
 
----
-
-## 核心特性
-
-- **高性能纯 Go 双拼核心**：
-  - 内置 7 套双拼方案（微软 `ms`、自然码 `ziranma`、小鹤 `xiaohe`、紫光 `ziguang`、智能 ABC `abc`、中文之星 `zwzx`、拼音加加 `pyjj`），完整支持零声母、分号韵母（`ing`）与单键简拼。
-  - DAG 音节切分 + Viterbi Beam Search 整句解码 + 上下文追踪（优先抓取前端 `SurroundingText`，不支持时自动降级为 96 字环形缓冲区）。
-- **紧凑 `mmap` 二进制大词库（`SHPBIND1`）**：
-  - 双数组 Trie + 倒排索引 + Bitset 分段索引二元语法，支持融合本地系统词库与 [`iDvel/rime-ice`](https://github.com/iDvel/rime-ice)（雾凇拼音，含 `tencent.dict.yaml` 自动注音），**226.5 万词冷启动仅 `1.93 ms`**，逐键解码 **Mean `0.16 ms` / P99 `0.58 ms`**。
-  - 支持从 Fcitx / SunPinyin / IBus / Rime 无损迁移个人词频，内置 WAL+快照本地用户词库（动态调频、自动记忆、快捷键 `Ctrl+Delete` 删词）。
-- **本地 AI 上下文候选重排（防卡顿强制熔断）**：
-  - **C99 直连后端（`c_abi`）**：零堆分配 C99 ABI（[`include/ime_reranker.h`](include/ime_reranker.h)），内置两套纯 C99 神经网络推理静态库：
-    - **INT8 中文因果 GPT-2**（[`models/gpt2_c99/`](models/gpt2_c99/)，`56.88 MiB`，AVX2 INT8×INT8 + 8 线程单并行域 OpenMP + 增量最长公共前缀 KV-Cache，单字 KV 命中 **`0.001 ms`**，增量 +2 字 **`~1.0 ms`**，2 字 6 路联合概率 **`~1.8 ms`**，36 题上下文消歧评测 **Top-1 `86.1%`**，无 `[SEP]` 句尾偏置）。
-    - **4 层中文 RoBERTa**（[`models/roberta_c99/`](models/roberta_c99/)，`33.58 MiB`，纯 C99 AVX2，P50 `2.11 ms`）。
-  - **本地 UDS/HTTP 服务后端（`uds_http`）**：极简 JSON 协议，方便外接 ONNX Runtime / `llama.cpp` / 自定义推理进程，详见 [`docs/ai_integration.md`](docs/ai_integration.md)。
-  - **硬性防卡顿保护**：支持逐键（`per_key`）与停顿（`pause`）两种触发模式，内置超时熔断与三态断路器（`Closed / Open / HalfOpen`），故障或超时瞬间无感降级回基础排序。
-- **三大 Linux 输入法框架全支持**：
-  - **IBus**：纯 Go 直接实现 `org.freedesktop.IBus.Engine`（[`frontend/ibus/`](frontend/ibus/)），支持共存式一键安装。
-  - **Fcitx 4**：极薄 C99 插件（[`frontend/fcitx4/`](frontend/fcitx4/)）进程内直调 `libxiapin.so`。
-  - **Fcitx 5**：极薄 C++17 `InputMethodEngineV2` 插件（[`frontend/fcitx5/`](frontend/fcitx5/)）进程内直调 `libxiapin.so`。
+**虾拼（XiaPin）** 是一款从零使用 **Golang + 纯 C99** 打造的 Linux 高性能中文双拼输入法。它不依赖 Python、PyTorch、ONNX Runtime 或任何云端接口，仅靠一个 **57 MiB 本地 INT8 因果 GPT-2 静态库** 和 **226 万词 `mmap` 词库**，就能在 **1~3 毫秒内** 完成带上下文理解的精准选词。
 
 ---
 
-## 目录结构
+## 为什么做「虾拼」？
+
+传统 Linux 双拼输入法往往卡在两个极端：要么**纯静态词频**，上下文稍微换个语境就选错字；要么外挂 Python/大模型服务，**内存暴涨、按键掉帧、配置地狱**。
+
+虾拼的做法很直接：**把 6 层中文 GPT-2 直接写进纯 C99（AVX2 INT8×INT8 + 增量 KV-Cache），编译进输入法进程里，并加上硬性超时熔断器。**
+
+### 看几个真实上下文消歧效果（微软双拼，100% 本地离线）
+
+| 光标前上下文（SurroundingText / 历史缓冲） | 按键 | 无 AI（纯词频） | **虾拼 + 本地 INT8 GPT-2** | 端到端耗时 |
+| :--- | :---: | :---: | :---: | ---: |
+| `他的死穴也恰好藏在这三条` | `gsli` | ~~公里~~ | **公理** ✅ | ~3.0 ms |
+| `今天跑了五` | `gsli` | 公里 | **公里** ✅ | ~3.0 ms |
+| `比如人的姓名，我先输入姓名然后` | `zl` | ~~在~~ | **再** ✅ | ~0.9 ms |
+| `比如人的姓名，我先输入姓名然后再` | `zl` | 在 | **在** ✅ | ~0.9 ms |
+| `比如人的姓名，我先输入` | `x;` | ~~性~~ | **姓** ✅ | ~0.9 ms |
+| `帮我发一封` | `ybjm` | 右键 / 邮件 | **邮件** ✅ | ~3.1 ms |
+
+---
+
+## 核心优势
+
+### 1. 极致性能：226 万词库亚毫秒解码，AI 重排热路径 0 堆分配
+- **自研 `SHPBIND1` `mmap` 二进制词库**：双数组 Trie + 倒排索引 + 283 KiB Bitset 分段 Bigram 索引 + 无损上界剪枝 Viterbi Beam Search。
+  - **226.5 万词冷启动仅 `1.93 ms`**，逐键解码 **Mean `0.16 ms` / P99 `0.58 ms`**。
+- **纯 C99 INT8 因果 GPT-2 推理引擎**（[`models/gpt2_c99/`](models/gpt2_c99/)）：
+  - **零 Python / 零 PyTorch / 零 ONNX / 零热路径 `malloc`**（经 `--wrap=malloc` 实测 `0 allocs / 0 frees`）。
+  - 手写 **AVX2 INT8×INT8（`vpmaddubsw` + `vpmaddwd`）** 矩阵乘 + `c_mlp` 256 维分块量化 + 单并行域 8 线程 OpenMP + **最长公共前缀增量 KV-Cache**。
+  - 相比 Masked-LM（BERT/RoBERTa），单向因果 GPT-2 天然贴合输入法“已知上文预测下文”的分布，彻底消除 `[SEP]` 句尾偏置。
+
+### 2. 硬性防卡顿保护：永远不卡键盘
+- 内置非阻塞 **超时熔断 + 三态断路器（`Closed / Open / HalfOpen`）**，支持逐键（`per_key`）与停顿（`pause`）两种触发模式。
+- 即便后台编译跑满 CPU、AI 推理超过预算（默认 `25 ms`），立即无感降级回纯 Go 基础排序，**绝不阻塞按键输入**。
+
+### 3. 100% 本地离线，隐私零泄露
+- 不发任何网络请求，不上传任何上下文和个人词频。
+- 所有个人词库以 **WAL + 快照** 存放在本机 `~/.local/share/shuangpin/`，支持从 **Fcitx / SunPinyin / IBus / Rime** 一键无损迁移，且绝不修改旧输入法配置。
+
+### 4. 克制干净的候选体验
+- **拒绝刷屏**：完整输入 N 个音节只出 N 字词与前字回退，不会把 `问题是 / 问题吗 / 问题吧 / 问题请` 塞满第一页；合成句候选自动按词干去重，常用首字无需狂翻页。
+- **内置 7 套双拼方案**：微软（`ms`）、自然码（`ziranma`）、小鹤（`xiaohe`）、紫光（`ziguang`）、智能 ABC（`abc`）、中文之星（`zwzx`）、拼音加加（`pyjj`），完整支持零声母与分号韵母（`ing`）。
+
+### 5. 一核三吃：IBus / Fcitx 4 / Fcitx 5 全支持 + 可插拔 AI 生态
+- 核心引擎通过统一 C-Shared 桥接库 `libxiapin.so`（[`include/xiapin_bridge.h`](include/xiapin_bridge.h)）同时服务三大框架：
+  - **IBus**：纯 Go 原生实现 `org.freedesktop.IBus.Engine`（[`frontend/ibus/`](frontend/ibus/)），共存式安装零侵入。
+  - **Fcitx 4**：极薄 C99 插件（[`frontend/fcitx4/`](frontend/fcitx4/)），进程内直调 `libxiapin.so`。
+  - **Fcitx 5**：极薄 C++17 `InputMethodEngineV2` 插件（[`frontend/fcitx5/`](frontend/fcitx5/)）。
+- **开放 AI 接入接口**：除内置 C99 GPT-2 / RoBERTa 引擎外，还开放 C99 ABI（[`include/ime_reranker.h`](include/ime_reranker.h)）与本地 UDS/HTTP JSON 协议，方便接入 `llama.cpp`、ONNX Runtime 或自定义模型，详见 [`docs/ai_integration.md`](docs/ai_integration.md)。
+
+---
+
+## 实测性能基准
+
+测试环境：AMD Ryzen 7 PRO 5850U（8 核 16 线程，Linux x86_64），226.5 万词 `rime-ice` 词库 + 56.88 MiB INT8 GPT-2：
+
+| 评测项 | 指标 | 实测结果 |
+| :--- | :--- | ---: |
+| **词库冷启动**（226.5 万词，131.7 MiB） | `MmapDict.Open` | **`1.93 ms`** |
+| **纯 Go 核心逐键解码**（6,520 键采样） | Mean / P50 / P99 | **`0.16 ms` / `0.11 ms` / `0.58 ms`** |
+| **C99 INT8 GPT-2 推理**（单字 KV 命中） | p50 / p99 | **`0.001 ms` / `0.003 ms`** |
+| **C99 INT8 GPT-2 推理**（+2 字增量前缀） | p50 | **`~0.9 ~ 1.1 ms`** |
+| **C99 INT8 GPT-2 推理**（2 字 6 分支联合概率） | p50 / p99 | **`~1.8 ms` / `~2.8 ms`** |
+| **端到端全链路（Go 解码 + GPT-2）** | 135 键 Mean / P99 / 熔断率 | **`1.36 ms` / `2.84 ms` / `0.00%`** |
+| **上下文消歧评测集**（36 题 `rerank_eval`） | Top-1 / Top-3 准确率 | **`86.1%` (31/36) / `91.7%` (33/36)** |
+| **热路径堆内存分配**（C99 推理） | `malloc` / `free` | **`0` / `0`** |
+
+---
+
+## 整体架构
 
 ```text
-.
-├── config/               # 配置 Schema 与 7 套内置双拼方案
-├── core/                 # 纯 Go 零依赖核心（shuangpin / decoder / dict / userdb / context / reranker）
-├── frontend/
-│   ├── ibus/             # 纯 Go IBus Engine 前端
-│   ├── cbridge/          # 公共 C-Shared 桥接库 (libxiapin.so)
-│   ├── fcitx4/           # Fcitx 4 C99 插件壳
-│   └── fcitx5/           # Fcitx 5 C++17 插件壳
-├── include/              # 公共 C99 ABI 头文件 (ime_reranker.h, xiapin_bridge.h)
-├── models/
-│   ├── gpt2_c99/         # 纯 C99 INT8 GPT-2 推理引擎（AVX2 + OpenMP + 增量 KV-Cache）
-│   └── roberta_c99/      # 纯 C99 4 层 RoBERTa 推理引擎
-├── tools/
-│   ├── dictbuild/        # SHPBIND1 二进制词库编译器（支持 rime-ice .dict.yaml）
-│   ├── migrate/          # 旧输入法个人词库无损迁移工具
-│   ├── export_gpt2.py    # 导出 INT8 GPT-2 扁平权重（无需 PyTorch）
-│   └── export_roberta.py # 导出 RoBERTa 扁平权重（无需 PyTorch）
-├── cmd/ime-cli/          # 无 GUI 终端交互调试工具
-├── bench/                # 延迟/内存分配压测 + rerank_eval 离线 AI 对比评测
-├── examples/             # dummy_c99 示例静态库 & mock_server 本地 UDS/HTTP 桩
-├── scripts/              # IBus 共存安装、卸载与热重启脚本
-└── docs/                 # AI 接入文档 (ai_integration.md)
+  IBus (纯 Go)        Fcitx 4 (C99 壳)        Fcitx 5 (C++17 壳)        ime-cli (终端)
+       │                     └──────────────┬──────────────┘                   │
+       │                              libxiapin.so                             │
+       └────────────────────────────────────┼──────────────────────────────────┘
+                                            ▼
+                   ┌─────────────────────────────────────────────────┐
+                   │             core.Engine (纯 Go 核心)             │
+                   │  Shuangpin DAG → Viterbi Beam → Diversity Sort  │
+                   │        │                   │              │     │
+                   │   SHPBIND1 mmap        WAL UserDB   Context     │
+                   │   (226.5 万词)        (个人词频)  (Surrounding) │
+                   └────────────────────────┬────────────────────────┘
+                                            │ FuseReranker (硬超时熔断 + 三态断路器)
+                        ┌───────────────────┴───────────────────┐
+                        ▼                                       ▼
+          C99 直连引擎 (c_abi, 零堆分配)              本地 UDS / HTTP 服务 (uds_http)
+          ├─ INT8 因果 GPT-2 (默认, 57 MiB)           └─ 外接 llama.cpp / ONNX / 自定义模型
+          └─ 4 层 RoBERTa (可选, 34 MiB)
 ```
 
 ---
 
-## 发布包安装（推荐）
+## 安装指南
 
-从 GitHub Releases 下载对应产物（或本地执行 `make package` 生成到 `dist/v0.1.0/`）：
+### 方式一：下载预编译发行包（推荐，免装 Go/GCC）
 
-### 方式 1：Debian / Ubuntu / Linux Mint（`.deb`）
+从 GitHub Releases 下载对应版本（或本地运行 `make package` 生成至 `dist/v0.1.0/`）：
+
+#### Debian / Ubuntu / Linux Mint（`.deb`）
 ```bash
 sudo apt install ./xiapin_0.1.0_amd64.deb
 
-# 解压词库与 INT8 GPT-2 模型（也可自行源码编译/导出）
+# 解压 226 万词库与本地 INT8 GPT-2 模型（也支持自行从源码编译/导出）
 mkdir -p ~/.local/share/shuangpin ~/.config/shuangpin
 tar -xzf xiapin-data-rime-ice-v0.1.0.tar.gz --strip-components=1 -C ~/.local/share/shuangpin --wildcards '*/shuangpin.dict'
 tar -xzf xiapin-model-gpt2-zh-q8-v0.1.0.tar.gz --strip-components=1 -C ~/.local/share/shuangpin --wildcards '*/gpt2_distil_zh_q8.bin'
 cp /usr/share/doc/xiapin/config.example.json ~/.config/shuangpin/config.json
-
-# Fcitx 4 用户重启：fcitx -r（在 fcitx-configtool 添加「虾拼双拼 (XiaPin)」）
-# IBus 用户重启：ibus-daemon -drx && ibus engine xiapin
 ```
+- **Fcitx 4 用户**：执行 `fcitx -r`，在 `fcitx-configtool` 中添加 **「虾拼双拼 (XiaPin)」**。
+- **IBus 用户**：执行 `ibus-daemon -drx && ibus engine xiapin`。
 
-### 方式 2：通用便携压缩包（`.tar.gz`）
+#### 通用 Linux 便携包（`.tar.gz`）
 ```bash
 tar -xzf xiapin-v0.1.0-linux-amd64.tar.gz
 cd xiapin-v0.1.0-linux-amd64
@@ -83,15 +131,13 @@ cd xiapin-v0.1.0-linux-amd64
 
 ---
 
-## 从源码编译与开发
+### 方式二：从源码编译
 
-### 1. 编译词库（可选融入 `rime-ice` 现代大词库）
-
+#### 1. 编译词库（推荐融合 `iDvel/rime-ice` 现代大词库）
 ```bash
-# 仅使用本机已有词库编译
-make dict
+make build
 
-# （推荐）下载 iDvel/rime-ice 现代词库后融合编译（~226 万词）
+# 下载雾凇拼音词库并融合编译（约 226.5 万词）
 mkdir -p data/rime-ice
 for f in 8105.dict.yaml 41448.dict.yaml base.dict.yaml ext.dict.yaml others.dict.yaml tencent.dict.yaml; do
   curl -fsSL "https://raw.githubusercontent.com/iDvel/rime-ice/main/cn_dicts/$f" -o "data/rime-ice/$f"
@@ -99,8 +145,7 @@ done
 ./bin/dictbuild -out data/shuangpin.dict -rime-dir data/rime-ice
 ```
 
-### 2. 导出本地 INT8 GPT-2 重排模型（仅需 `python3 + numpy`，约 57 MiB）
-
+#### 2. 导出本地 INT8 GPT-2 模型（仅需 `python3 + numpy`，无需 PyTorch）
 ```bash
 mkdir -p data/models/gpt2_distil_zh
 for f in config.json vocab.txt pytorch_model.bin; do
@@ -111,41 +156,29 @@ python3 tools/export_gpt2.py
 install -Dm644 data/models/gpt2_distil_zh_q8.bin ~/.local/share/shuangpin/gpt2_distil_zh_q8.bin
 ```
 
-### 3. 按你的输入法框架编译安装
-
-#### A. IBus（开箱即用，推荐）
+#### 3. 按框架编译与安装
 ```bash
-# 纯 Go 无 AI 版：make build
-# 带纯 C99 INT8 GPT-2 本地 AI 重排版：
-make gpt2
-make install
-./scripts/restart-ibus.sh
-ibus engine xiapin
+# IBus（带本地 INT8 GPT-2；纯 Go 无 AI 版用 make build）
+make gpt2 && make install && ./scripts/restart-ibus.sh && ibus engine xiapin
+
+# Fcitx 4（需先 sudo apt install fcitx-libs-dev）
+make fcitx4 && make -C frontend/fcitx4 install
+
+# Fcitx 5（需先 sudo apt install libfcitx5core-dev cmake）
+make fcitx5 && sudo cmake --install frontend/fcitx5/build
+install -Dm755 bin/libxiapin.so ~/.local/lib/libxiapin.so && fcitx5 -r
 ```
 
-#### B. Fcitx 4
+#### 4. 一键迁移旧输入法个人词库（可选，只读不破坏原配置）
 ```bash
-# 安装 Fcitx 4 开发头文件（Debian / Ubuntu / Linux Mint）
-sudo apt install fcitx-libs-dev
-
-make fcitx4
-make -C frontend/fcitx4 install
-```
-
-#### C. Fcitx 5
-```bash
-# 安装 Fcitx 5 开发头文件
-sudo apt install libfcitx5core-dev cmake
-
-make fcitx5
-sudo cmake --install frontend/fcitx5/build
-install -Dm755 bin/libxiapin.so ~/.local/lib/libxiapin.so
-fcitx5 -r
+./bin/migrate -out ~/.local/share/shuangpin
 ```
 
 ---
 
-## 配置示例（`~/.config/shuangpin/config.json`）
+## 配置说明（`~/.config/shuangpin/config.json`）
+
+完整示例见 [`config/config.example.json`](config/config.example.json)：
 
 ```json
 {
@@ -170,19 +203,58 @@ fcitx5 -r
 }
 ```
 
+- **可选双拼方案**：`ms`（微软）、`ziranma`（自然码）、`xiaohe`（小鹤）、`ziguang`（紫光）、`abc`（智能 ABC）、`zwzx`（中文之星）、`pyjj`（拼音加加）。
+- **常用快捷键**：左 `Shift` 单击或 `Ctrl+Space` 切中/英，`-` / `=` 翻页，`Ctrl+Delete` 删除当前选中用户词条。
+
 ---
 
-## CLI 调试与测试
+## 命令行调试与压测
+
+无需切桌面输入法，直接在终端即可验证候选排序、得分拆解（词频 / Bigram / 用户词频 / AI Rerank）与微秒耗时：
 
 ```bash
-# 终端查看候选得分拆解（词频 / Bigram / 用户词频 / AI Rerank / 微秒耗时）
-./bin/ime-cli -config ~/.config/shuangpin/config.json -context "比如人的姓名，我先输入姓名然后" -keys "zl"
+# 单次测试（加载真实配置与个人词库，单次只读不写入）
+./bin/ime-cli -config ~/.config/shuangpin/config.json -userdb ~/.local/share/shuangpin \
+  -context "他的死穴也恰好藏在这三条" -keys "gsli"
 
-# 运行全量 Go 测试、C99 GPT-2 基准与 C-Shared 桥接测试
+# 对比关闭 AI 时的基础排序
+./bin/ime-cli -config ~/.config/shuangpin/config.json -rerank-mode noop \
+  -context "他的死穴也恰好藏在这三条" -keys "gsli"
+
+# 交互式 REPL（输入 "上下文|双拼按键" 连续调试）
+./bin/ime-cli -config ~/.config/shuangpin/config.json
+
+# 运行全套测试、基准压测与打包
 make test
 make -C models/gpt2_c99 test
 make test-cbridge
 make bench
+make package
+```
+
+---
+
+## 目录结构
+
+```text
+.
+├── config/               # 配置 Schema、7 套内置双拼方案与示例配置
+├── core/                 # 纯 Go 零依赖核心（shuangpin / decoder / dict / userdb / context / reranker）
+├── frontend/
+│   ├── ibus/             # 纯 Go IBus Engine 前端
+│   ├── cbridge/          # 公共 C-Shared 桥接库 (libxiapin.so)
+│   ├── fcitx4/           # Fcitx 4 C99 插件壳
+│   └── fcitx5/           # Fcitx 5 C++17 插件壳
+├── include/              # 公共 C99 ABI 头文件 (ime_reranker.h, xiapin_bridge.h)
+├── models/
+│   ├── gpt2_c99/         # 纯 C99 INT8 因果 GPT-2 推理引擎（AVX2 INT8xINT8 + OpenMP + 增量 KV-Cache）
+│   └── roberta_c99/      # 纯 C99 4 层 RoBERTa 推理引擎
+├── tools/                # dictbuild 词库编译器 / migrate 词库迁移 / INT8 权重导出脚本
+├── cmd/ime-cli/          # 终端单次 & 交互式调试工具
+├── bench/                # 核心延迟压测 + rerank_eval 上下文消歧评测
+├── examples/             # dummy_c99 静态库示例 & mock_server UDS/HTTP 服务示例
+├── scripts/              # IBus 安装/重启/卸载脚本 & 一键发布打包脚本 (package.sh)
+└── docs/                 # AI 接入架构文档 (ai_integration.md)
 ```
 
 ## License
