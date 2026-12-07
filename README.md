@@ -1,13 +1,14 @@
 # 虾拼 (XiaPin) 🦐
 
-> 你只管“虾拼”，选词交给 **226 万词库** 和 **本地 INT8 GPT-2** 救场。
+> 你只管“虾拼”，选词交给 **226 万词库** 和 **100% 离线本地 AI** 救场 —— **有 AI 的理解力，没有云输入法的偷窥。**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![100% Offline AI](https://img.shields.io/badge/Privacy-100%25%20Offline%20%7C%20No%20Network-brightgreen.svg)](#1-用-ai但绝不联网真正意义上的隐私安全)
 [![Go](https://img.shields.io/badge/Core-Pure%20Go-00ADD8.svg)](core/)
 [![C99](https://img.shields.io/badge/AI%20Engine-Pure%20C99%20AVX2%20INT8-orange.svg)](models/gpt2_c99/)
 [![Linux](https://img.shields.io/badge/Linux-IBus%20%7C%20Fcitx4%20%7C%20Fcitx5-green.svg)](#安装指南)
 
-**虾拼（XiaPin）** 是一款从零使用 **Golang + 纯 C99** 打造的 Linux 高性能中文双拼输入法。它不依赖 Python、PyTorch、ONNX Runtime 或任何云端接口，仅靠一个 **57 MiB 本地 INT8 因果 GPT-2 静态库** 和 **226 万词 `mmap` 词库**，就能在 **1~3 毫秒内** 完成带上下文理解的精准选词。
+**虾拼（XiaPin）** 是一款从零使用 **Golang + 纯 C99** 打造的 Linux 高性能中文双拼输入法。**全程零联网、零云端上传、零遥测**，也不需要安装 Python、PyTorch 或 ONNX Runtime —— 仅靠进程内嵌的 **57 MiB 纯 C99 INT8 因果 GPT-2** 与 **226 万词 `mmap` 词库**，断网状态下也能在 **1~3 毫秒内** 完成精准上下文选词。
 
 ---
 
@@ -32,7 +33,12 @@
 
 ## 核心优势
 
-### 1. 极致性能：226 万词库亚毫秒解码，AI 重排热路径 0 堆分配
+### 1. 用 AI，但绝不联网：真正意义上的隐私安全
+- **零网络权限、断网满血运行**：默认 `c_abi` 模式直接将纯 C99 推理引擎编译进输入法进程，**不发任何 HTTP/DNS 请求、甚至不开任何本地端口**；拔掉网线或防火墙全禁，AI 重排体验分毫不减。
+- **输入数据永不出机**：你的聊天内容、工作文档、代码注释、内部术语和光标前上下文（`SurroundingText`）全部只在本地内存走一遍前向推理即释放，零云端日志、零遥测、零账号绑定。
+- **本地专属记忆**：个人词频以明文可控的 WAL + 快照保存在本机 `~/.local/share/shuangpin/`，支持从 Fcitx / SunPinyin / IBus / Rime 无损迁移，且绝不改动旧输入法配置。
+
+### 2. 极致性能：226 万词库亚毫秒解码，AI 重排热路径 0 堆分配
 - **自研 `SHPBIND1` `mmap` 二进制词库**：双数组 Trie + 倒排索引 + 283 KiB Bitset 分段 Bigram 索引 + 无损上界剪枝 Viterbi Beam Search。
   - **226.5 万词冷启动仅 `1.93 ms`**，逐键解码 **Mean `0.16 ms` / P99 `0.58 ms`**。
 - **纯 C99 INT8 因果 GPT-2 推理引擎**（[`models/gpt2_c99/`](models/gpt2_c99/)）：
@@ -40,13 +46,9 @@
   - 手写 **AVX2 INT8×INT8（`vpmaddubsw` + `vpmaddwd`）** 矩阵乘 + `c_mlp` 256 维分块量化 + 单并行域 8 线程 OpenMP + **最长公共前缀增量 KV-Cache**。
   - 相比 Masked-LM（BERT/RoBERTa），单向因果 GPT-2 天然贴合输入法“已知上文预测下文”的分布，彻底消除 `[SEP]` 句尾偏置。
 
-### 2. 硬性防卡顿保护：永远不卡键盘
+### 3. 硬性防卡顿保护：永远不卡键盘
 - 内置非阻塞 **超时熔断 + 三态断路器（`Closed / Open / HalfOpen`）**，支持逐键（`per_key`）与停顿（`pause`）两种触发模式。
 - 即便后台编译跑满 CPU、AI 推理超过预算（默认 `25 ms`），立即无感降级回纯 Go 基础排序，**绝不阻塞按键输入**。
-
-### 3. 100% 本地离线，隐私零泄露
-- 不发任何网络请求，不上传任何上下文和个人词频。
-- 所有个人词库以 **WAL + 快照** 存放在本机 `~/.local/share/shuangpin/`，支持从 **Fcitx / SunPinyin / IBus / Rime** 一键无损迁移，且绝不修改旧输入法配置。
 
 ### 4. 克制干净的候选体验
 - **拒绝刷屏**：完整输入 N 个音节只出 N 字词与前字回退，不会把 `问题是 / 问题吗 / 问题吧 / 问题请` 塞满第一页；合成句候选自动按词干去重，常用首字无需狂翻页。
