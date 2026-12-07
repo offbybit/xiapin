@@ -469,6 +469,26 @@ func TestDecoderCandidateDiversityNoPrefixFlood(t *testing.T) {
 	if !foundWen {
 		t.Fatalf("expected 1st-syllable fallback (问/文) reachable in top-7, got %+v", res.Candidates[:topN])
 	}
+
+	// Partial 2nd-syllable input ("zot" = zuo + t*) must NOT emit 3/4/5-char UserDB lookahead phrases
+	// like "昨天我" / "昨天今天" / "昨天那份" / "昨天我说过".
+	dict.addWord([]string{"zuo", "tian"}, "昨天", 30, -6.9)
+	dict.addWord([]string{"zuo", "tan"}, "座谈", 31, -8.2)
+	user := newMockUserDict()
+	user.entries["zuo tian wo"] = []UserEntry{{Text: "昨天我", SyllableKey: "zuo tian wo", Freq: 10, IsPhrase: true}}
+	user.entries["zuo tian jin tian"] = []UserEntry{{Text: "昨天今天", SyllableKey: "zuo tian jin tian", Freq: 10, IsPhrase: true}}
+	user.entries["zuo tian na fen"] = []UserEntry{{Text: "昨天那份", SyllableKey: "zuo tian na fen", Freq: 10, IsPhrase: true}}
+	user.entries["zuo tian wo shuo guo"] = []UserEntry{{Text: "昨天我说过", SyllableKey: "zuo tian wo shuo guo", Freq: 10, IsPhrase: true}}
+
+	resZot := dec.Decode("zot", "", tbl, dict, user)
+	if len(resZot.Candidates) == 0 || resZot.Candidates[0].Text != "昨天" {
+		t.Fatalf("expected 昨天 top-1 for zot, got %+v", resZot.Candidates)
+	}
+	for _, c := range resZot.Candidates {
+		if c.Length > 2 {
+			t.Fatalf("partial 2-syllable input zot must not emit >2-char phrase %q: %+v", c.Text, resZot.Candidates)
+		}
+	}
 }
 
 func BenchmarkDecodeSentence(b *testing.B) {

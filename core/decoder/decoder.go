@@ -498,7 +498,7 @@ func (d *Decoder) expandLatticeDFS(
 					for _, de := range d.dictBuf {
 						if int(de.SyllCount) == depth+1 {
 							d.addLatticeEdge(startPos, e.End, de.Text, de.WordID, de.SyllCount, float64(de.LogProb), 0, false, SourcePrefix, true, isTrailing, "", syllNames, d.syllIDBuf[:depth+1])
-						} else if int(de.SyllCount) > depth+1 && startPos == skipSep(rawASCII, 0) && isTrailing {
+						} else if depth == 0 && int(de.SyllCount) > depth+1 && startPos == skipSep(rawASCII, 0) && isTrailing {
 							d.emitPrefixExtensionCandidate(de, syllNames, d.syllIDBuf[:depth+1], endTarget, true)
 						}
 					}
@@ -514,7 +514,7 @@ func (d *Decoder) expandLatticeDFS(
 						if ueSyllCount == depth+1 {
 							wid, logP := resolveUserEntryScore(ue, dict)
 							d.addLatticeEdge(startPos, e.End, ue.Text, wid, uint8(ueSyllCount), logP, ue.Freq, ue.IsPhrase, SourceUser, true, isTrailing, ue.SyllableKey, syllNames, d.syllIDBuf[:depth+1])
-						} else if ueSyllCount > depth+1 && startPos == skipSep(rawASCII, 0) && isTrailing {
+						} else if depth == 0 && ueSyllCount > depth+1 && startPos == skipSep(rawASCII, 0) && isTrailing {
 							d.emitUserPrefixExtensionCandidate(ue, ueSyllCount, syllNames, d.syllIDBuf[:depth+1], endTarget)
 						}
 					}
