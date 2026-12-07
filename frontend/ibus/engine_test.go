@@ -1,13 +1,17 @@
 package ibus
 
 import (
+	"context"
 	"fmt"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/godbus/dbus/v5"
 
 	"shuangpin/config"
 	"shuangpin/core"
+	"shuangpin/core/reranker"
 )
 
 type emittedSignal struct {
@@ -17,6 +21,7 @@ type emittedSignal struct {
 }
 
 type mockExportConn struct {
+	mu      sync.Mutex
 	exports map[string]interface{}
 	signals []emittedSignal
 }
@@ -29,6 +34,8 @@ func newMockExportConn() *mockExportConn {
 
 func (m *mockExportConn) Export(v interface{}, path dbus.ObjectPath, iface string) error {
 	key := string(path) + "|" + iface
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if v == nil {
 		delete(m.exports, key)
 		return nil
@@ -38,19 +45,25 @@ func (m *mockExportConn) Export(v interface{}, path dbus.ObjectPath, iface strin
 }
 
 func (m *mockExportConn) Emit(path dbus.ObjectPath, name string, values ...interface{}) error {
+	m.mu.Lock()
 	m.signals = append(m.signals, emittedSignal{
 		Path:   path,
 		Name:   name,
 		Values: values,
 	})
+	m.mu.Unlock()
 	return nil
 }
 
 func (m *mockExportConn) clearSignals() {
+	m.mu.Lock()
 	m.signals = nil
+	m.mu.Unlock()
 }
 
 func (m *mockExportConn) findSignals(suffix string) []emittedSignal {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	var out []emittedSignal
 	for _, s := range m.signals {
 		if s.Name == suffix {
@@ -397,4 +410,267 @@ func TestNavigationAndPropertyActivate(t *testing.T) {
 	if len(conn.findSignals("org.freedesktop.IBus.Engine.RegisterProperties")) != 1 {
 		t.Fatal("expected RegisterProperties after scheme change")
 	}
+}
+
+type asyncMockCoreEngine struct {
+	*mockCoreEngine
+	composeGen   uint64
+	asyncHandler func(core.Action)
+}
+
+func (a *asyncMockCoreEngine) SetAsyncUpdateHandler(fn func(core.Action)) {
+	a.asyncHandler = fn
+}
+
+func (a *asyncMockCoreEngine) ComposeGen() uint64 {
+	return a.composeGen
+}
+
+func TestHandleAsyncUpdateFreshnessAndStaleDiscard(t *testing.T) {
+	conn := newMockExportConn()
+	base := newMockCoreEngine()
+	base.state.Composing = true
+	base.nextAction = core.Action{
+		Type:    core.ActionUpdate,
+		Handled: true,
+		Preedit: core.Preedit{
+			RawASCII:  "udpn",
+			Display:   "shuang'pin",
+			CursorPos: 4,
+		},
+		Candidates:      []core.Candidate{{Text: "双拼"}, {Text: "双频"}},
+		PageSize:        5,
+		TotalCandidates: 2,
+		ComposeGen:      7,
+	}
+
+	eng := &asyncMockCoreEngine{
+		mockCoreEngine: base,
+		composeGen:     7,
+	}
+	svc := NewEngineService("/org/freedesktop/IBus/Engine/1", conn, eng, false, nil)
+	if eng.asyncHandler == nil {
+		t.Fatalf("expected NewEngineService to register AsyncUpdateNotifier handler")
+	}
+
+	// Synchronous key event establishes lastRawASCII="udpn" and lastComposeGen=7.
+	if _, derr := svc.ProcessKeyEvent('n', 0, 0); derr != nil {
+		t.Fatalf("ProcessKeyEvent: %v", derr)
+	}
+	conn.clearSignals()
+
+	// 1. Stale RawASCII -> discarded
+	eng.asyncHandler(core.Action{
+		Type:       core.ActionUpdate,
+		Preedit:    core.Preedit{RawASCII: "udp", Display: "shuang'p"},
+		Candidates: []core.Candidate{{Text: "双频"}},
+		ComposeGen: 7,
+	})
+	if sigs := conn.findSignals("org.freedesktop.IBus.Engine.UpdateLookupTable"); len(sigs) != 0 {
+		t.Fatalf("expected stale RawASCII async update discarded, got %d signals", len(sigs))
+	}
+
+	// 2. Stale ComposeGen -> discarded
+	eng.asyncHandler(core.Action{
+		Type:       core.ActionUpdate,
+		Preedit:    core.Preedit{RawASCII: "udpn", Display: "shuang'pin"},
+		Candidates: []core.Candidate{{Text: "双频"}},
+		ComposeGen: 6,
+	})
+	if sigs := conn.findSignals("org.freedesktop.IBus.Engine.UpdateLookupTable"); len(sigs) != 0 {
+		t.Fatalf("expected stale ComposeGen async update discarded, got %d signals", len(sigs))
+	}
+
+	// 3. Matching RawASCII and ComposeGen -> UpdateLookupTable emitted with reranked Top-1
+	eng.asyncHandler(core.Action{
+		Type:            core.ActionUpdate,
+		Handled:         true,
+		Preedit:         core.Preedit{RawASCII: "udpn", Display: "shuang'pin", CursorPos: 4},
+		Candidates:      []core.Candidate{{Text: "双频"}, {Text: "双拼"}},
+		PageSize:        5,
+		TotalCandidates: 2,
+		ComposeGen:      7,
+	})
+	sigs := conn.findSignals("org.freedesktop.IBus.Engine.UpdateLookupTable")
+	if len(sigs) != 1 {
+		t.Fatalf("expected 1 UpdateLookupTable signal for fresh async update, got %d", len(sigs))
+	}
+	tbl := sigs[0].Values[0].(dbus.Variant).Value().(IBusLookupTable)
+	top0, err := UnwrapIBusText(tbl.Candidates[0])
+	if err != nil || top0 != "双频" {
+		t.Fatalf("async UpdateLookupTable top0 = %q (err=%v), want 双频", top0, err)
+	}
+
+	// 4. Not composing -> discarded
+	conn.clearSignals()
+	base.state.Composing = false
+	eng.asyncHandler(core.Action{
+		Type:       core.ActionUpdate,
+		Preedit:    core.Preedit{RawASCII: "udpn", Display: "shuang'pin"},
+		Candidates: []core.Candidate{{Text: "双频"}},
+		ComposeGen: 7,
+	})
+	if sigs := conn.findSignals("org.freedesktop.IBus.Engine.UpdateLookupTable"); len(sigs) != 0 {
+		t.Fatalf("expected async update discarded when not composing")
+	}
+
+	// 5. After close/Destroy -> discarded
+	base.state.Composing = true
+	_ = svc.Destroy()
+	eng.asyncHandler(core.Action{
+		Type:       core.ActionUpdate,
+		Preedit:    core.Preedit{RawASCII: "udpn", Display: "shuang'pin"},
+		Candidates: []core.Candidate{{Text: "双频"}},
+		ComposeGen: 7,
+	})
+	if sigs := conn.findSignals("org.freedesktop.IBus.Engine.UpdateLookupTable"); len(sigs) != 0 {
+		t.Fatalf("expected async update discarded after Destroy")
+	}
+}
+
+type ibusTestDict struct {
+	syll2ID map[string]uint16
+	id2Syll map[uint16]string
+	entries map[uint32]core.DictEntry
+	list    []core.DictEntry
+	key2ID  [2]uint16
+}
+
+func newIBusTestDict() *ibusTestDict {
+	d := &ibusTestDict{
+		syll2ID: map[string]uint16{"shuang": 1, "pin": 2},
+		id2Syll: map[uint16]string{1: "shuang", 2: "pin"},
+		entries: make(map[uint32]core.DictEntry),
+		key2ID:  [2]uint16{1, 2},
+		list: []core.DictEntry{
+			{Text: "双拼", WordID: 1, SyllCount: 2, LogProb: -5.0},
+			{Text: "双频", WordID: 2, SyllCount: 2, LogProb: -6.5},
+		},
+	}
+	for _, e := range d.list {
+		d.entries[e.WordID] = e
+	}
+	return d
+}
+
+func (d *ibusTestDict) SyllableID(p string) (uint16, bool) { id, ok := d.syll2ID[p]; return id, ok }
+func (d *ibusTestDict) SyllableName(id uint16) string      { return d.id2Syll[id] }
+func (d *ibusTestDict) LookupExact(sylls []uint16, limit int, dst []core.DictEntry) []core.DictEntry {
+	if len(sylls) == 2 && sylls[0] == d.key2ID[0] && sylls[1] == d.key2ID[1] {
+		for i := 0; i < len(d.list) && i < limit; i++ {
+			dst = append(dst, d.list[i])
+		}
+	}
+	return dst
+}
+func (d *ibusTestDict) LookupPrefix(_ []uint16, _ string, _ int, dst []core.DictEntry) []core.DictEntry {
+	return dst
+}
+func (d *ibusTestDict) LookupUnigram(wid uint32) (float32, bool) {
+	e, ok := d.entries[wid]
+	return e.LogProb, ok
+}
+func (d *ibusTestDict) LookupBigram(_, _ uint32) (float32, bool) { return 0, false }
+func (d *ibusTestDict) LookupWordID(_ string) (uint32, bool)     { return 0, false }
+func (d *ibusTestDict) Stats() core.DictStats                    { return core.DictStats{} }
+func (d *ibusTestDict) Close() error                             { return nil }
+
+type ibusBoostReranker struct{}
+
+func (ibusBoostReranker) Name() string { return "ibus-boost" }
+func (ibusBoostReranker) Rerank(_ context.Context, req reranker.RerankRequest, dst []reranker.RerankScore) ([]reranker.RerankScore, error) {
+	for _, c := range req.Candidates {
+		sc := 0.0
+		if c.Text == "双频" {
+			sc = 15.0
+		}
+		dst = append(dst, reranker.RerankScore{Index: c.Index, Score: sc, Confidence: 1.0})
+	}
+	return dst, nil
+}
+
+func TestIBusPauseModeEndToEndAndConcurrentDestroy(t *testing.T) {
+	conn := newMockExportConn()
+	cfg := config.DefaultConfig()
+	cfg.Reranker.Enabled = true
+	cfg.Reranker.TriggerMode = config.TriggerPause
+	cfg.Reranker.PauseDelayMs = 20
+	cfg.Reranker.TimeoutMs = 20
+	cfg.Reranker.BaseWeight = 1.0
+	cfg.Reranker.RerankWeight = 1.0
+
+	eng, err := core.NewEngine(cfg, core.EngineDeps{
+		Dict:     newIBusTestDict(),
+		Reranker: ibusBoostReranker{},
+	})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+
+	svc := NewEngineService("/org/freedesktop/IBus/Engine/1", conn, eng, false, nil)
+	_ = svc.Enable()
+	conn.clearSignals()
+
+	for _, ch := range "udpn" {
+		if _, derr := svc.ProcessKeyEvent(uint32(ch), 0, 0); derr != nil {
+			t.Fatalf("ProcessKeyEvent(%c): %v", ch, derr)
+		}
+	}
+
+	// Immediately after typing, top candidate is base "双拼".
+	tables := conn.findSignals("org.freedesktop.IBus.Engine.UpdateLookupTable")
+	if len(tables) != 1 {
+		t.Fatalf("expected 1 lookup table signal right after udpn, got %d", len(tables))
+	}
+	tblBase := tables[0].Values[0].(dbus.Variant).Value().(IBusLookupTable)
+	baseTop, _ := UnwrapIBusText(tblBase.Candidates[0])
+	if baseTop != "双拼" {
+		t.Fatalf("immediate base Top-1 = %q, want 双拼", baseTop)
+	}
+
+	// Wait for pause rerank to emit an updated UpdateLookupTable with "双频".
+	deadline := time.Now().Add(500 * time.Millisecond)
+	gotReranked := false
+	for time.Now().Before(deadline) {
+		tables = conn.findSignals("org.freedesktop.IBus.Engine.UpdateLookupTable")
+		if len(tables) >= 2 {
+			last := tables[len(tables)-1]
+			tblAsync := last.Values[0].(dbus.Variant).Value().(IBusLookupTable)
+			asyncTop, _ := UnwrapIBusText(tblAsync.Candidates[0])
+			if asyncTop == "双频" {
+				gotReranked = true
+				break
+			}
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !gotReranked {
+		t.Fatalf("did not receive async UpdateLookupTable promoting 双频; signals=%d", len(tables))
+	}
+
+	// Destroy concurrently while typing/resetting must not deadlock.
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 15; i++ {
+			_, _ = svc.ProcessKeyEvent('u', 0, 0)
+			_, _ = svc.ProcessKeyEvent('d', 0, 0)
+			_, _ = svc.ProcessKeyEvent('p', 0, 0)
+			_, _ = svc.ProcessKeyEvent('n', 0, 0)
+			_ = svc.Reset()
+		}
+	}()
+	time.Sleep(5 * time.Millisecond)
+	done := make(chan struct{})
+	go func() {
+		_ = svc.Destroy()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatalf("svc.Destroy() deadlocked under concurrent activity")
+	}
+	wg.Wait()
 }

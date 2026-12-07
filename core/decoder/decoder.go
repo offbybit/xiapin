@@ -174,6 +174,7 @@ type Decoder struct {
 	// Per-Decode context state for prefix extensions and compound bigrams
 	curDict             DictSource
 	curPrevCtxWordID    uint32
+	curCtxPrevLen       int
 	curCtxLastChar      string
 	curCtxLastCharLogP  float32
 	hasCtxLastCharLogP  bool
@@ -632,8 +633,10 @@ func (d *Decoder) scoreTransition(
 				matched = true
 			}
 		}
-		// Statistical 2-char compound context fallback (e.g. 飞+机 -> 飞机)
-		if !matched && prev == nil && d.curCtxLastChar != "" && le.wordID != 0 && utf8.RuneCountInString(le.text) == 1 {
+		// Statistical 2-char compound context fallback (e.g. 飞+机 -> 飞机).
+		// Only apply when the context suffix is NOT already a complete multi-char word
+		// (prevents false cross-word splices like 输入 + 行 -> 入行).
+		if !matched && prev == nil && d.curCtxPrevLen <= 1 && d.curCtxLastChar != "" && le.wordID != 0 && utf8.RuneCountInString(le.text) == 1 {
 			if len(d.curCtxLastChar)+len(le.text) <= len(d.compBuf) {
 				cn := copy(d.compBuf[:], d.curCtxLastChar)
 				cn += copy(d.compBuf[cn:], le.text)
@@ -1095,6 +1098,7 @@ func (d *Decoder) materializeEdgeSyllKey(le *latticeEdge) string {
 }
 
 func (d *Decoder) resolveContextInfo(contextPrefix string, dict DictSource) uint32 {
+	d.curCtxPrevLen = 0
 	d.curCtxLastChar = ""
 	d.curCtxLastCharLogP = 0
 	d.hasCtxLastCharLogP = false
@@ -1124,6 +1128,7 @@ func (d *Decoder) resolveContextInfo(contextPrefix string, dict DictSource) uint
 	}
 	for i := count - 1; i >= 0; i-- {
 		if wid, ok := dict.LookupWordID(contextPrefix[offsets[i]:]); ok && wid != 0 {
+			d.curCtxPrevLen = i + 1
 			return wid
 		}
 	}

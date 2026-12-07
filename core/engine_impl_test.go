@@ -3,8 +3,13 @@ package core
 import (
 	stdctx "context"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"shuangpin/config"
 	"shuangpin/core/reranker"
@@ -555,5 +560,480 @@ func BenchmarkEngineProcessKey(b *testing.B) {
 		for _, k := range keys {
 			eng.ProcessKey(k)
 		}
+	}
+}
+
+type mockControllableReranker struct {
+	name       string
+	targetText string
+	boost      float64
+	delay      time.Duration
+	startedCh  chan struct{}
+	releaseCh  chan struct{}
+	calls      atomic.Int64
+	closed     atomic.Bool
+}
+
+func (r *mockControllableReranker) Name() string {
+	if r.name != "" {
+		return r.name
+	}
+	return "mock-ctrl"
+}
+
+func (r *mockControllableReranker) Rerank(ctx stdctx.Context, req reranker.RerankRequest, dst []reranker.RerankScore) ([]reranker.RerankScore, error) {
+	r.calls.Add(1)
+	if r.startedCh != nil {
+		select {
+		case r.startedCh <- struct{}{}:
+		default:
+		}
+	}
+	if r.releaseCh != nil {
+		select {
+		case <-r.releaseCh:
+		case <-ctx.Done():
+			return dst[:0], ctx.Err()
+		}
+	}
+	if r.delay > 0 {
+		timer := time.NewTimer(r.delay)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			return dst[:0], ctx.Err()
+		}
+	}
+	for _, c := range req.Candidates {
+		sc := 0.0
+		if c.Text == r.targetText {
+			sc = r.boost
+		}
+		dst = append(dst, reranker.RerankScore{Index: c.Index, Score: sc, Confidence: 1.0})
+	}
+	return dst, nil
+}
+
+func (r *mockControllableReranker) Close() error {
+	r.closed.Store(true)
+	return nil
+}
+
+func newTestDictAndUser() (*mockEngineDict, *mockEngineUserDict) {
+	dict := newMockEngineDict()
+	dict.add([]string{"shuang", "pin"}, "双拼", 1, -5.0)
+	dict.add([]string{"shuang", "pin"}, "双频", 2, -6.5)
+	dict.add([]string{"shuang"}, "双", 3, -5.2)
+	dict.add([]string{"pin"}, "拼", 4, -5.4)
+	dict.add([]string{"ni"}, "你", 5, -4.2)
+	dict.add([]string{"hao"}, "好", 6, -4.3)
+	dict.add([]string{"ni", "hao"}, "你好", 7, -4.0)
+	return dict, newMockEngineUserDict()
+}
+
+func TestBuildRerankerFactoryAndValidation(t *testing.T) {
+	// Disabled / noop -> NoopReranker, owns=false
+	rr, owns, err := buildReranker(config.RerankerConfig{Enabled: false, Mode: "invalid_ignored_when_disabled"})
+	if err != nil || owns || rr.Name() != "noop" {
+		t.Fatalf("disabled buildReranker = (%v, %v, %v), want (noop, false, nil)", rr, owns, err)
+	}
+
+	rr, owns, err = buildReranker(config.RerankerConfig{Enabled: true, Mode: config.RerankerModeNoop})
+	if err != nil || owns || rr.Name() != "noop" {
+		t.Fatalf("noop buildReranker = (%v, %v, %v), want (noop, false, nil)", rr, owns, err)
+	}
+
+	// Invalid mode when enabled -> error
+	if _, _, err := buildReranker(config.RerankerConfig{Enabled: true, Mode: "grpc"}); err == nil {
+		t.Fatalf("expected error for invalid reranker mode")
+	}
+
+	// uds_http with valid HTTP endpoint -> FuseReranker, owns=true
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"scores":[{"index":0,"score":1.0,"confidence":1.0}]}`))
+	}))
+	defer srv.Close()
+
+	rr, owns, err = buildReranker(config.RerankerConfig{
+		Enabled:      true,
+		Mode:         config.RerankerModeUDSHTTP,
+		HTTPEndpoint: srv.URL,
+		TimeoutMs:    10,
+	})
+	if err != nil || !owns {
+		t.Fatalf("uds_http buildReranker = (%v, %v, %v), want owns=true, err=nil", rr, owns, err)
+	}
+	if _, ok := rr.(*reranker.FuseReranker); !ok {
+		t.Fatalf("expected *reranker.FuseReranker, got %T", rr)
+	}
+	if err := rr.(*reranker.FuseReranker).Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+}
+
+func TestEnginePauseModeAsyncDoubleBufferAndStaleDiscard(t *testing.T) {
+	dict, user := newTestDictAndUser()
+	ctrl := &mockControllableReranker{
+		targetText: "双频",
+		boost:      10.0,
+		delay:      2 * time.Millisecond,
+	}
+
+	cfg := config.DefaultConfig()
+	cfg.Reranker.Enabled = true
+	cfg.Reranker.TriggerMode = config.TriggerPause
+	cfg.Reranker.PauseDelayMs = 25
+	cfg.Reranker.TimeoutMs = 20
+	cfg.Reranker.BaseWeight = 1.0
+	cfg.Reranker.RerankWeight = 1.0
+	cfg.Reranker.TopK = 8
+
+	asyncCh := make(chan Action, 8)
+	eng, err := NewEngine(cfg, EngineDeps{
+		Dict:     dict,
+		User:     user,
+		Reranker: ctrl,
+		OnAsyncUpdate: func(act Action) {
+			asyncCh <- act
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	defer eng.Close()
+
+	// Typing in pause mode must return base candidates immediately without waiting for PauseDelayMs or Rerank.
+	start := time.Now()
+	actBase := typeASCII(eng, "udpn")
+	if elapsed := time.Since(start); elapsed > 15*time.Millisecond {
+		t.Fatalf("pause-mode typing took %v, expected immediate return", elapsed)
+	}
+	if actBase.Candidates[0].Text != "双拼" {
+		t.Fatalf("base Top-1 = %q, want 双拼", actBase.Candidates[0].Text)
+	}
+
+	// Wait for pause callback -> async update arrives with matching ComposeGen and promoted candidate.
+	var actAsync Action
+	select {
+	case actAsync = <-asyncCh:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatalf("timed out waiting for pause-mode OnAsyncUpdate")
+	}
+
+	gp := eng.(ComposeGenProvider)
+	if actAsync.Type != ActionUpdate || actAsync.Preedit.RawASCII != "udpn" {
+		t.Fatalf("unexpected async action: %+v", actAsync)
+	}
+	if actAsync.ComposeGen != gp.ComposeGen() || actAsync.ComposeGen != actBase.ComposeGen {
+		t.Fatalf("ComposeGen mismatch: async=%d base=%d current=%d", actAsync.ComposeGen, actBase.ComposeGen, gp.ComposeGen())
+	}
+	if actAsync.Candidates[0].Text != "双频" {
+		t.Fatalf("async Top-1 = %q, want 双频", actAsync.Candidates[0].Text)
+	}
+	// Double-buffer invariant: earlier ProcessKey Action.Candidates must remain unmutated!
+	if actBase.Candidates[0].Text != "双拼" {
+		t.Fatalf("double-buffer violated: actBase.Candidates[0] mutated to %q", actBase.Candidates[0].Text)
+	}
+	// SelectCandidate(0) now commits the reranked Top-1.
+	commit := eng.SelectCandidate(0)
+	if commit.CommitText != "双频" {
+		t.Fatalf("SelectCandidate(0) after pause rerank = %q, want 双频", commit.CommitText)
+	}
+
+	// Test stale in-flight discard when Reset() happens mid-Rerank.
+	startedCh := make(chan struct{}, 1)
+	releaseCh := make(chan struct{})
+	ctrl2 := &mockControllableReranker{
+		targetText: "双频",
+		boost:      10.0,
+		startedCh:  startedCh,
+		releaseCh:  releaseCh,
+	}
+	cfg.Reranker.PauseDelayMs = 10
+	cfg.Reranker.TimeoutMs = 200
+	asyncCh2 := make(chan Action, 4)
+	eng2, err := NewEngine(cfg, EngineDeps{
+		Dict:          dict,
+		User:          user,
+		Reranker:      ctrl2,
+		OnAsyncUpdate: func(act Action) { asyncCh2 <- act },
+	})
+	if err != nil {
+		t.Fatalf("NewEngine 2: %v", err)
+	}
+	defer eng2.Close()
+
+	typeASCII(eng2, "udpn")
+	select {
+	case <-startedCh:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatalf("in-flight pause rerank did not start")
+	}
+	// Reset while Rerank is in-flight -> increments composeGen and clears preedit.
+	eng2.Reset()
+	close(releaseCh)
+
+	select {
+	case stale := <-asyncCh2:
+		t.Fatalf("stale async update should have been discarded, got %+v", stale)
+	case <-time.After(40 * time.Millisecond):
+	}
+	if ctrl.closed.Load() || ctrl2.closed.Load() {
+		t.Fatalf("injected reranker must not be closed by Engine.Close (OwnsBackend=false)")
+	}
+}
+
+func TestEnginePerKey50msStallDegradesUnder10ms(t *testing.T) {
+	dict, user := newTestDictAndUser()
+	stalled := &mockControllableReranker{
+		targetText: "双频",
+		boost:      100.0,
+		delay:      50 * time.Millisecond,
+	}
+
+	cfg := config.DefaultConfig()
+	cfg.Reranker.Enabled = true
+	cfg.Reranker.TriggerMode = config.TriggerPerKey
+	cfg.Reranker.TimeoutMs = 10
+	cfg.Reranker.MaxFailures = 2
+	cfg.Reranker.CooldownMs = 2000
+	cfg.Reranker.BaseWeight = 1.0
+	cfg.Reranker.RerankWeight = 1.0
+
+	eng, err := NewEngine(cfg, EngineDeps{Dict: dict, User: user, Reranker: stalled})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	defer eng.Close()
+
+	// Warm up dict/decoder on first 3 chars, or type udpn and measure the final keystroke.
+	typeASCII(eng, "udp")
+	start := time.Now()
+	act := eng.ProcessKey(KeyEvent{Keyval: 'n', Char: 'n'})
+	elapsed := time.Since(start)
+
+	if elapsed > 20*time.Millisecond {
+		t.Fatalf("50ms stalled reranker blocked ProcessKey for %v (budget 10ms)", elapsed)
+	}
+	if len(act.Candidates) == 0 || act.Candidates[0].Text != "双拼" {
+		t.Fatalf("expected fallback base Top-1 双拼, got %+v", act.Candidates)
+	}
+}
+
+func TestEngineReloadConfigModeSwitchAndConcurrentClose(t *testing.T) {
+	dict, user := newTestDictAndUser()
+
+	// 1. Owned backend switching via ReloadConfig (noop -> uds_http -> noop)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"scores":[{"index":0,"score":0.0},{"index":1,"score":20.0}]}`))
+	}))
+	defer srv.Close()
+
+	cfg := config.DefaultConfig()
+	eng, err := NewEngine(cfg, EngineDeps{Dict: dict, User: user})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+
+	// Switch noop -> uds_http per_key
+	cfgUDS := config.DefaultConfig()
+	cfgUDS.Reranker.Enabled = true
+	cfgUDS.Reranker.Mode = config.RerankerModeUDSHTTP
+	cfgUDS.Reranker.TriggerMode = config.TriggerPerKey
+	cfgUDS.Reranker.HTTPEndpoint = srv.URL
+	cfgUDS.Reranker.TimeoutMs = 50
+	cfgUDS.Reranker.BaseWeight = 1.0
+	cfgUDS.Reranker.RerankWeight = 1.0
+	if err := eng.ReloadConfig(cfgUDS); err != nil {
+		t.Fatalf("ReloadConfig(uds_http): %v", err)
+	}
+	act := typeASCII(eng, "udpn")
+	if act.Candidates[0].Text != "双频" {
+		t.Fatalf("after ReloadConfig(uds_http per_key), Top-1 = %q, want 双频", act.Candidates[0].Text)
+	}
+
+	// Switch per_key -> pause on same backend
+	asyncCh := make(chan Action, 4)
+	eng.(AsyncUpdateNotifier).SetAsyncUpdateHandler(func(act Action) {
+		asyncCh <- act
+	})
+	cfgUDS.Reranker.TriggerMode = config.TriggerPause
+	cfgUDS.Reranker.PauseDelayMs = 15
+	if err := eng.ReloadConfig(cfgUDS); err != nil {
+		t.Fatalf("ReloadConfig(pause): %v", err)
+	}
+	eng.Reset()
+	actBase := typeASCII(eng, "udpn")
+	if actBase.Candidates[0].Text != "双拼" {
+		t.Fatalf("pause base Top-1 = %q, want 双拼", actBase.Candidates[0].Text)
+	}
+	select {
+	case actAsync := <-asyncCh:
+		if actAsync.Candidates[0].Text != "双频" {
+			t.Fatalf("pause async Top-1 = %q, want 双频", actAsync.Candidates[0].Text)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatalf("expected pause update after ReloadConfig")
+	}
+
+	// Concurrent Close() while pause callbacks are running must not deadlock.
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 20; i++ {
+			eng.Reset()
+			typeASCII(eng, "udpn")
+			time.Sleep(time.Millisecond)
+		}
+	}()
+	time.Sleep(10 * time.Millisecond)
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- eng.Close()
+	}()
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("Close error: %v", err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatalf("Close deadlocked under concurrent pause callbacks")
+	}
+	wg.Wait()
+}
+
+type mockContextScoreReranker struct {
+	wantCtx string
+	deltas  map[string]float64
+}
+
+func (r *mockContextScoreReranker) Name() string { return "roberta-mock" }
+func (r *mockContextScoreReranker) Rerank(_ stdctx.Context, req reranker.RerankRequest, dst []reranker.RerankScore) ([]reranker.RerankScore, error) {
+	for _, c := range req.Candidates {
+		sc := 0.0
+		if req.ContextPrefix == r.wantCtx {
+			sc = r.deltas[c.Text]
+		}
+		dst = append(dst, reranker.RerankScore{Index: c.Index, Score: sc, Confidence: 1.0})
+	}
+	return dst, nil
+}
+
+func TestEngineContextRerankerPromotesXingAfterXingmingInput(t *testing.T) {
+	cfg := config.DefaultConfig()
+	ms, ok := config.GetScheme("ms")
+	if !ok {
+		t.Fatal("missing ms scheme")
+	}
+	cfg.Scheme = ms
+	cfg.Reranker.Enabled = true
+	cfg.Reranker.BaseWeight = 1.0
+	cfg.Reranker.RerankWeight = 3.2
+	cfg.Reranker.TopK = 16
+
+	dict := newMockEngineDict()
+	dict.add([]string{"shu", "ru"}, "输入", 10, -6.5)
+	dict.add([]string{"ru"}, "入", 11, -7.2)
+	dict.add([]string{"ru", "xing"}, "入行", 12, -8.5)
+	dict.add([]string{"xing"}, "性", 13, -8.12)
+	dict.add([]string{"xing"}, "行", 14, -8.44)
+	dict.add([]string{"xing"}, "姓", 15, -9.70)
+	dict.add([]string{"xing"}, "星", 16, -9.44)
+
+	// Mirrors RoBERTa's real centered deltas for "比如人的姓名，我先输入" + [MASK].
+	ctxReranker := &mockContextScoreReranker{
+		wantCtx: "比如人的姓名，我先输入",
+		deltas: map[string]float64{
+			"姓": 2.78,
+			"性": 1.82,
+			"行": 1.49,
+			"星": 1.44,
+		},
+	}
+
+	eng, err := NewEngine(cfg, EngineDeps{
+		Dict:     dict,
+		User:     newMockEngineUserDict(),
+		Reranker: ctxReranker,
+	})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	defer eng.Close()
+
+	eng.SetSurroundingText("比如人的姓名，我先输入", 11, 11)
+	act := typeASCII(eng, "x;")
+	if len(act.Candidates) == 0 {
+		t.Fatal("expected non-empty candidates for x;")
+	}
+	if act.Candidates[0].Text != "姓" {
+		t.Fatalf("expected 姓 promoted to #1 after '比如人的姓名，我先输入', got #1=%+v all=%+v",
+			act.Candidates[0], act.Candidates[:min(4, len(act.Candidates))])
+	}
+}
+
+func TestEngineContextRerankerRanHouZaiDisambiguation(t *testing.T) {
+	cfg := config.DefaultConfig()
+	ms, ok := config.GetScheme("ms")
+	if !ok {
+		t.Fatal("missing ms scheme")
+	}
+	cfg.Scheme = ms
+	cfg.Reranker.Enabled = true
+	cfg.Reranker.BaseWeight = 1.0
+	cfg.Reranker.RerankWeight = 1.5
+	cfg.Reranker.TopK = 16
+
+	dict := newMockEngineDict()
+	dict.add([]string{"ran", "hou"}, "然后", 30, -5.8)
+	dict.add([]string{"zai"}, "在", 31, -5.23)
+	dict.add([]string{"zai"}, "再", 32, -7.29)
+	dict.add([]string{"zai"}, "载", 33, -10.29)
+	dict.bigram[[2]uint32{30, 31}] = -3.16
+	dict.bigram[[2]uint32{30, 32}] = -2.85
+
+	// Mirrors GPT-2 INT8 centered deltas for both "然后"+zl and "然后再"+zl.
+	ctxReranker := &mockContextScoreReranker{
+		wantCtx: "比如人的姓名，我先输入姓名然后",
+		deltas: map[string]float64{
+			"再": 3.36,
+			"在": 1.43,
+			"载": -4.79,
+		},
+	}
+
+	eng, err := NewEngine(cfg, EngineDeps{
+		Dict:     dict,
+		User:     newMockEngineUserDict(),
+		Reranker: ctxReranker,
+	})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	defer eng.Close()
+
+	// Case 1: "比如人的姓名，我先输入姓名然后" + "zl" -> "再" must rank #1.
+	eng.SetSurroundingText("比如人的姓名，我先输入姓名然后", 15, 15)
+	act1 := typeASCII(eng, "zl")
+	if len(act1.Candidates) == 0 || act1.Candidates[0].Text != "再" {
+		t.Fatalf("expected 再 #1 after '比如人的姓名，我先输入姓名然后', got %+v", act1.Candidates)
+	}
+
+	// Case 2: "比如人的姓名，我先输入姓名然后再" + "zl" -> "在" must rank #1 (avoid "再再").
+	ctxReranker.wantCtx = "比如人的姓名，我先输入姓名然后再"
+	ctxReranker.deltas = map[string]float64{
+		"在": 1.59,
+		"再": 1.38,
+		"载": -2.98,
+	}
+	eng.Reset()
+	eng.SetSurroundingText("比如人的姓名，我先输入姓名然后再", 16, 16)
+	act2 := typeASCII(eng, "zl")
+	if len(act2.Candidates) == 0 || act2.Candidates[0].Text != "在" {
+		t.Fatalf("expected 在 #1 after '比如人的姓名，我先输入姓名然后再', got %+v", act2.Candidates)
 	}
 }

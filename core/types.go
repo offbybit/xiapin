@@ -113,6 +113,7 @@ type Action struct {
 	Punc            PuncMode    `json:"punc"`
 	AuxText         string      `json:"aux_text"`
 	StatusMessage   string      `json:"status_message"`
+	ComposeGen      uint64      `json:"-"`
 }
 
 type ContextSource uint8

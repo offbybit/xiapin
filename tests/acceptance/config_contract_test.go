@@ -330,6 +330,175 @@ func TestLoadConfigPresetsClampingAndErrors(t *testing.T) {
 	}
 }
 
+func TestPhase2RerankerConfigDefaultsAndModes(t *testing.T) {
+	cfg := config.DefaultConfig()
+	if cfg.Reranker.Enabled {
+		t.Errorf("default Reranker.Enabled = true, want false")
+	}
+	if cfg.Reranker.Mode != config.RerankerModeNoop {
+		t.Errorf("default Reranker.Mode = %q, want %q", cfg.Reranker.Mode, config.RerankerModeNoop)
+	}
+	if cfg.Reranker.TriggerMode != config.TriggerPerKey {
+		t.Errorf("default Reranker.TriggerMode = %q, want %q", cfg.Reranker.TriggerMode, config.TriggerPerKey)
+	}
+	if cfg.Reranker.PauseDelayMs != 80 {
+		t.Errorf("default Reranker.PauseDelayMs = %d, want 80", cfg.Reranker.PauseDelayMs)
+	}
+	if cfg.Reranker.TimeoutMs != 10 {
+		t.Errorf("default Reranker.TimeoutMs = %d, want 10", cfg.Reranker.TimeoutMs)
+	}
+	if cfg.Reranker.TopK != 16 {
+		t.Errorf("default Reranker.TopK = %d, want 16", cfg.Reranker.TopK)
+	}
+	if cfg.Reranker.BaseWeight != 1.0 || cfg.Reranker.RerankWeight != 0.0 {
+		t.Errorf("default Reranker weights = (%v, %v), want (1.0, 0.0)", cfg.Reranker.BaseWeight, cfg.Reranker.RerankWeight)
+	}
+	if cfg.Reranker.MaxFailures != 3 {
+		t.Errorf("default Reranker.MaxFailures = %d, want 3", cfg.Reranker.MaxFailures)
+	}
+	if cfg.Reranker.CooldownMs != 2000 {
+		t.Errorf("default Reranker.CooldownMs = %d, want 2000", cfg.Reranker.CooldownMs)
+	}
+
+	dir := t.TempDir()
+
+	// Valid modes + trigger modes + normalization + ~/ expansion.
+	cases := []struct {
+		name        string
+		json        string
+		wantMode    config.RerankerMode
+		wantTrigger config.RerankerTriggerMode
+	}{
+		{
+			name: "noop_default_empty",
+			json: `{"reranker": {"enabled": false, "mode": "", "trigger_mode": ""}}`,
+			wantMode: config.RerankerModeNoop,
+			wantTrigger: config.TriggerPerKey,
+		},
+		{
+			name: "c_abi_per_key",
+			json: `{
+  "reranker": {
+    "enabled": true,
+    "mode": "  C_ABI ",
+    "trigger_mode": "PER_KEY",
+    "timeout_ms": 8,
+    "top_k": 12,
+    "base_weight": 0.4,
+    "rerank_weight": 0.6,
+    "model_path": "~/models/reranker.bin"
+  }
+}`,
+			wantMode:    config.RerankerModeCABI,
+			wantTrigger: config.TriggerPerKey,
+		},
+		{
+			name: "uds_http_pause",
+			json: `{
+  "reranker": {
+    "enabled": true,
+    "mode": "uds_http",
+    "trigger_mode": " Pause ",
+    "pause_delay_ms": 120,
+    "timeout_ms": 10,
+    "uds_socket": "~/run/reranker.sock",
+    "http_endpoint": "http://127.0.0.1:18080/rerank",
+    "max_failures": 5,
+    "cooldown_ms": 3000
+  }
+}`,
+			wantMode:    config.RerankerModeUDSHTTP,
+			wantTrigger: config.TriggerPause,
+		},
+	}
+
+	home, _ := os.UserHomeDir()
+	for _, tc := range cases {
+		p := filepath.Join(dir, tc.name+".json")
+		if err := os.WriteFile(p, []byte(tc.json), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		loaded, err := config.LoadConfig(p)
+		if err != nil {
+			t.Fatalf("LoadConfig(%s): %v", tc.name, err)
+		}
+		if loaded.Reranker.Mode != tc.wantMode {
+			t.Errorf("%s: Mode = %q, want %q", tc.name, loaded.Reranker.Mode, tc.wantMode)
+		}
+		if loaded.Reranker.TriggerMode != tc.wantTrigger {
+			t.Errorf("%s: TriggerMode = %q, want %q", tc.name, loaded.Reranker.TriggerMode, tc.wantTrigger)
+		}
+		if tc.name == "c_abi_per_key" {
+			if strings.HasPrefix(loaded.Reranker.ModelPath, "~/") {
+				t.Errorf("ModelPath ~ expansion failed: %q", loaded.Reranker.ModelPath)
+			}
+			if home != "" && loaded.Reranker.ModelPath != filepath.Join(home, "models", "reranker.bin") {
+				t.Errorf("ModelPath = %q, want under %q", loaded.Reranker.ModelPath, home)
+			}
+		}
+		if tc.name == "uds_http_pause" {
+			if strings.HasPrefix(loaded.Reranker.UDSSocket, "~/") {
+				t.Errorf("UDSSocket ~ expansion failed: %q", loaded.Reranker.UDSSocket)
+			}
+			if home != "" && loaded.Reranker.UDSSocket != filepath.Join(home, "run", "reranker.sock") {
+				t.Errorf("UDSSocket = %q, want under %q", loaded.Reranker.UDSSocket, home)
+			}
+			if loaded.Reranker.HTTPEndpoint != "http://127.0.0.1:18080/rerank" {
+				t.Errorf("HTTPEndpoint = %q", loaded.Reranker.HTTPEndpoint)
+			}
+			if loaded.Reranker.PauseDelayMs != 120 || loaded.Reranker.MaxFailures != 5 || loaded.Reranker.CooldownMs != 3000 {
+				t.Errorf("unexpected pause/fuse config: %+v", loaded.Reranker)
+			}
+		}
+	}
+
+	// Non-positive values clamp back to safe Phase 2 defaults.
+	clampPath := filepath.Join(dir, "rerank_clamp.json")
+	clampJSON := `{
+  "reranker": {
+    "enabled": true,
+    "mode": "noop",
+    "trigger_mode": "per_key",
+    "pause_delay_ms": 0,
+    "timeout_ms": -5,
+    "top_k": 0,
+    "max_failures": -1,
+    "cooldown_ms": 0
+  }
+}`
+	if err := os.WriteFile(clampPath, []byte(clampJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	clamped, err := config.LoadConfig(clampPath)
+	if err != nil {
+		t.Fatalf("LoadConfig(rerank_clamp): %v", err)
+	}
+	if clamped.Reranker.PauseDelayMs != 80 ||
+		clamped.Reranker.TimeoutMs != 10 ||
+		clamped.Reranker.TopK != 16 ||
+		clamped.Reranker.MaxFailures != 3 ||
+		clamped.Reranker.CooldownMs != 2000 {
+		t.Errorf("reranker default clamping failed: %+v", clamped.Reranker)
+	}
+
+	// Invalid Mode or TriggerMode MUST return an error.
+	badModePath := filepath.Join(dir, "bad_mode.json")
+	if err := os.WriteFile(badModePath, []byte(`{"reranker": {"mode": "grpc"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := config.LoadConfig(badModePath); err == nil {
+		t.Errorf("expected LoadConfig to reject unknown reranker.mode")
+	}
+
+	badTriggerPath := filepath.Join(dir, "bad_trigger.json")
+	if err := os.WriteFile(badTriggerPath, []byte(`{"reranker": {"trigger_mode": "idle_magic"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := config.LoadConfig(badTriggerPath); err == nil {
+		t.Errorf("expected LoadConfig to reject unknown reranker.trigger_mode")
+	}
+}
+
 func containsAll(slice []string, targets ...string) bool {
 	set := make(map[string]bool, len(slice))
 	for _, s := range slice {

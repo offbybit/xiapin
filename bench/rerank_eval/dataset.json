@@ -1,0 +1,440 @@
+[
+  {
+    "id": "ctx_01_shuangpin",
+    "context": "我想用",
+    "keys": "udpn",
+    "scheme": "ziranma",
+    "expected": "双拼",
+    "candidates": [
+      {"text": "双频", "syllable_key": "shuang pin", "base_score": -5.0, "lm_score": -5.0, "user_score": 0.0},
+      {"text": "双拼", "syllable_key": "shuang pin", "base_score": -5.8, "lm_score": -5.8, "user_score": 0.0},
+      {"text": "水瓶", "syllable_key": "shui ping", "base_score": -6.4, "lm_score": -6.4, "user_score": 0.0}
+    ]
+  },
+  {
+    "id": "ctx_02_zhenhao",
+    "context": "今天天气",
+    "keys": "vfhk",
+    "scheme": "ziranma",
+    "expected": "真好",
+    "candidates": [
+      {"text": "正好", "syllable_key": "zheng hao", "base_score": -4.8, "lm_score": -4.8, "user_score": 0.0},
+      {"text": "真好", "syllable_key": "zhen hao", "base_score": -5.6, "lm_score": -5.6, "user_score": 0.0},
+      {"text": "阵豪", "syllable_key": "zhen hao", "base_score": -6.8, "lm_score": -6.8, "user_score": 0.0}
+    ]
+  },
+  {
+    "id": "ctx_03_wenjian",
+    "context": "打开",
+    "keys": "wfjm",
+    "scheme": "ziranma",
+    "expected": "文件",
+    "candidates": [
+      {"text": "稳健", "syllable_key": "wen jian", "base_score": -4.9, "lm_score": -4.9, "user_score": 0.0},
+      {"text": "文件", "syllable_key": "wen jian", "base_score": -5.7, "lm_score": -5.7, "user_score": 0.0},
+      {"text": "问卷", "syllable_key": "wen juan", "base_score": -6.5, "lm_score": -6.5, "user_score": 0.0}
+    ]
+  },
+  {
+    "id": "ctx_04_bianyi_full",
+    "context": "正在",
+    "keys": "bmyi",
+    "scheme": "ziranma",
+    "expected": "编译",
+    "candidates": [
+      {"text": "贬义", "syllable_key": "bian yi", "base_score": -5.1, "lm_score": -5.1, "user_score": 0.0},
+      {"text": "编译", "syllable_key": "bian yi", "base_score": -5.9, "lm_score": -5.9, "user_score": 0.0},
+      {"text": "便宜", "syllable_key": "pian yi", "base_score": -6.3, "lm_score": -6.3, "user_score": 0.0}
+    ]
+  },
+  {
+    "id": "ctx_05_bianyi_partial",
+    "context": "正在",
+    "keys": "bmy",
+    "scheme": "ziranma",
+    "expected": "编译",
+    "candidates": [
+      {"text": "便于", "syllable_key": "bian yu", "base_score": -5.0, "lm_score": -5.0, "user_score": 0.0},
+      {"text": "边缘", "syllable_key": "bian yuan", "base_score": -5.3, "lm_score": -5.3, "user_score": 0.0},
+      {"text": "编译", "syllable_key": "bian yi", "base_score": -5.9, "lm_score": -5.9, "user_score": 0.0}
+    ]
+  },
+  {
+    "id": "ctx_06_biancheng_full",
+    "context": "学习",
+    "keys": "bmig",
+    "scheme": "ziranma",
+    "expected": "编程",
+    "candidates": [
+      {"text": "变成", "syllable_key": "bian cheng", "base_score": -4.9, "lm_score": -4.9, "user_score": 0.0},
+      {"text": "编程", "syllable_key": "bian cheng", "base_score": -5.7, "lm_score": -5.7, "user_score": 0.0},
+      {"text": "边城", "syllable_key": "bian cheng", "base_score": -6.5, "lm_score": -6.5, "user_score": 0.0}
+    ]
+  },
+  {
+    "id": "ctx_07_biancheng_partial",
+    "context": "学习",
+    "keys": "bmi",
+    "scheme": "ziranma",
+    "expected": "编程",
+    "candidates": [
+      {"text": "变成", "syllable_key": "bian cheng", "base_score": -4.9, "lm_score": -4.9, "user_score": 0.0},
+      {"text": "编程", "syllable_key": "bian cheng", "base_score": -5.7, "lm_score": -5.7, "user_score": 0.0},
+      {"text": "便成", "syllable_key": "bian cheng", "base_score": -6.4, "lm_score": -6.4, "user_score": 0.0}
+    ]
+  },
+  {
+    "id": "ctx_08_youjian",
+    "context": "发送",
+    "keys": "ybjm",
+    "scheme": "ziranma",
+    "expected": "邮件",
+    "candidates": [
+      {"text": "右键", "syllable_key": "you jian", "base_score": -5.0, "lm_score": -5.0, "user_score": 0.0},
+      {"text": "邮件", "syllable_key": "you jian", "base_score": -5.8, "lm_score": -5.8, "user_score": 0.0},
+      {"text": "右肩", "syllable_key": "you jian", "base_score": -6.6, "lm_score": -6.6, "user_score": 0.0}
+    ]
+  },
+  {
+    "id": "ctx_09_huanjing",
+    "context": "配置",
+    "keys": "hrjy",
+    "scheme": "ziranma",
+    "expected": "环境",
+    "candidates": [
+      {"text": "幻境", "syllable_key": "huan jing", "base_score": -5.1, "lm_score": -5.1, "user_score": 0.0},
+      {"text": "环境", "syllable_key": "huan jing", "base_score": -5.9, "lm_score": -5.9, "user_score": 0.0},
+      {"text": "幻景", "syllable_key": "huan jing", "base_score": -6.7, "lm_score": -6.7, "user_score": 0.0}
+    ]
+  },
+  {
+    "id": "ctx_10_moxing",
+    "context": "人工智能",
+    "keys": "moxy",
+    "scheme": "ziranma",
+    "expected": "模型",
+    "candidates": [
+      {"text": "魔性", "syllable_key": "mo xing", "base_score": -5.0, "lm_score": -5.0, "user_score": 0.0},
+      {"text": "模型", "syllable_key": "mo xing", "base_score": -5.8, "lm_score": -5.8, "user_score": 0.0},
+      {"text": "模拟", "syllable_key": "mo ni", "base_score": -6.2, "lm_score": -6.2, "user_score": 0.0}
+    ]
+  },
+  {
+    "id": "ctx_11_xiangying_full",
+    "context": "服务器",
+    "keys": "xdyy",
+    "scheme": "ziranma",
+    "expected": "响应",
+    "candidates": [
+      {"text": "相应", "syllable_key": "xiang ying", "base_score": -4.8, "lm_score": -4.8, "user_score": 0.0},
+      {"text": "响应", "syllable_key": "xiang ying", "base_score": -5.6, "lm_score": -5.6, "user_score": 0.0},
+      {"text": "响声", "syllable_key": "xiang sheng", "base_score": -6.5, "lm_score": -6.5, "user_score": 0.0}
+    ]
+  },
+  {
+    "id": "ctx_12_xiangying_partial",
+    "context": "服务器",
+    "keys": "xdy",
+    "scheme": "ziranma",
+    "expected": "响应",
+    "candidates": [
+      {"text": "相应", "syllable_key": "xiang ying", "base_score": -4.8, "lm_score": -4.8, "user_score": 0.0},
+      {"text": "想要", "syllable_key": "xiang yao", "base_score": -5.1, "lm_score": -5.1, "user_score": 0.0},
+      {"text": "享有", "syllable_key": "xiang you", "base_score": -5.3, "lm_score": -5.3, "user_score": 0.0},
+      {"text": "响应", "syllable_key": "xiang ying", "base_score": -5.8, "lm_score": -5.8, "user_score": 0.0}
+    ]
+  },
+  {
+    "id": "ctx_13_tongguo",
+    "context": "测试",
+    "keys": "tsgo",
+    "scheme": "ziranma",
+    "expected": "通过",
+    "candidates": [
+      {"text": "痛过", "syllable_key": "tong guo", "base_score": -5.0, "lm_score": -5.0, "user_score": 0.0},
+      {"text": "通过", "syllable_key": "tong guo", "base_score": -5.8, "lm_score": -5.8, "user_score": 0.0},
+      {"text": "同过", "syllable_key": "tong guo", "base_score": -6.4, "lm_score": -6.4, "user_score": 0.0}
+    ]
+  },
+  {
+    "id": "ctx_14_yongli_full",
+    "context": "测试",
+    "keys": "ysli",
+    "scheme": "ziranma",
+    "expected": "用例",
+    "candidates": [
+      {"text": "用力", "syllable_key": "yong li", "base_score": -4.7, "lm_score": -4.7, "user_score": 0.0},
+      {"text": "用例", "syllable_key": "yong li", "base_score": -5.6, "lm_score": -5.6, "user_score": 0.0},
+      {"text": "拥立", "syllable_key": "yong li", "base_score": -6.6, "lm_score": -6.6, "user_score": 0.0}
+    ]
+  },
+  {
+    "id": "ctx_15_yongli_partial",
+    "context": "测试",
+    "keys": "ysl",
+    "scheme": "ziranma",
+    "expected": "用例",
+    "candidates": [
+      {"text": "用了", "syllable_key": "yong le", "base_score": -4.6, "lm_score": -4.6, "user_score": 0.0},
+      {"text": "用来", "syllable_key": "yong lai", "base_score": -5.0, "lm_score": -5.0, "user_score": 0.0},
+      {"text": "用力", "syllable_key": "yong li", "base_score": -5.2, "lm_score": -5.2, "user_score": 0.0},
+      {"text": "用例", "syllable_key": "yong li", "base_score": -6.0, "lm_score": -6.0, "user_score": 0.0}
+    ]
+  },
+  {
+    "id": "ctx_16_daima",
+    "context": "提交",
+    "keys": "dlma",
+    "scheme": "ziranma",
+    "expected": "代码",
+    "candidates": [
+      {"text": "代吗", "syllable_key": "dai ma", "base_score": -5.1, "lm_score": -5.1, "user_score": 0.0},
+      {"text": "代码", "syllable_key": "dai ma", "base_score": -5.9, "lm_score": -5.9, "user_score": 0.0},
+      {"text": "带吗", "syllable_key": "dai ma", "base_score": -6.7, "lm_score": -6.7, "user_score": 0.0}
+    ]
+  },
+  {
+    "id": "ctx_17_shujuku",
+    "context": "连接",
+    "keys": "uujuku",
+    "scheme": "ziranma",
+    "expected": "数据库",
+    "candidates": [
+      {"text": "输局库", "syllable_key": "shu ju ku", "base_score": -5.2, "lm_score": -5.2, "user_score": 0.0},
+      {"text": "数据库", "syllable_key": "shu ju ku", "base_score": -6.0, "lm_score": -6.0, "user_score": 0.0},
+      {"text": "书局库", "syllable_key": "shu ju ku", "base_score": -6.8, "lm_score": -6.8, "user_score": 0.0}
+    ]
+  },
+  {
+    "id": "ctx_18_yilai_full",
+    "context": "安装",
+    "keys": "yill",
+    "scheme": "ziranma",
+    "expected": "依赖",
+    "candidates": [
+      {"text": "以来", "syllable_key": "yi lai", "base_score": -4.9, "lm_score": -4.9, "user_score": 0.0},
+      {"text": "依赖", "syllable_key": "yi lai", "base_score": -5.7, "lm_score": -5.7, "user_score": 0.0},
+      {"text": "一来", "syllable_key": "yi lai", "base_score": -6.5, "lm_score": -6.5, "user_score": 0.0}
+    ]
+  },
+  {
+    "id": "ctx_19_yilai_partial",
+    "context": "安装",
+    "keys": "yil",
+    "scheme": "ziranma",
+    "expected": "依赖",
+    "candidates": [
+      {"text": "以来", "syllable_key": "yi lai", "base_score": -4.9, "lm_score": -4.9, "user_score": 0.0},
+      {"text": "医疗", "syllable_key": "yi liao", "base_score": -5.1, "lm_score": -5.1, "user_score": 0.0},
+      {"text": "一路", "syllable_key": "yi lu", "base_score": -5.3, "lm_score": -5.3, "user_score": 0.0},
+      {"text": "依赖", "syllable_key": "yi lai", "base_score": -5.9, "lm_score": -5.9, "user_score": 0.0}
+    ]
+  },
+  {
+    "id": "ctx_20_xielou_full",
+    "context": "内存",
+    "keys": "xxlb",
+    "scheme": "ziranma",
+    "expected": "泄漏",
+    "candidates": [
+      {"text": "泄露", "syllable_key": "xie lou", "base_score": -5.0, "lm_score": -5.0, "user_score": 0.0},
+      {"text": "泄漏", "syllable_key": "xie lou", "base_score": -5.8, "lm_score": -5.8, "user_score": 0.0},
+      {"text": "谢喽", "syllable_key": "xie lou", "base_score": -6.8, "lm_score": -6.8, "user_score": 0.0}
+    ]
+  },
+  {
+    "id": "ctx_21_xielou_partial",
+    "context": "内存",
+    "keys": "xxl",
+    "scheme": "ziranma",
+    "expected": "泄漏",
+    "candidates": [
+      {"text": "写了", "syllable_key": "xie le", "base_score": -4.8, "lm_score": -4.8, "user_score": 0.0},
+      {"text": "鞋类", "syllable_key": "xie lei", "base_score": -5.2, "lm_score": -5.2, "user_score": 0.0},
+      {"text": "泄露", "syllable_key": "xie lou", "base_score": -5.6, "lm_score": -5.6, "user_score": 0.0},
+      {"text": "泄漏", "syllable_key": "xie lou", "base_score": -6.0, "lm_score": -6.0, "user_score": 0.0}
+    ]
+  },
+  {
+    "id": "ctx_22_jianwei_partial",
+    "context": "双拼",
+    "keys": "jmw",
+    "scheme": "ziranma",
+    "expected": "键位",
+    "candidates": [
+      {"text": "见我", "syllable_key": "jian wo", "base_score": -5.0, "lm_score": -5.0, "user_score": 0.0},
+      {"text": "键位", "syllable_key": "jian wei", "base_score": -5.6, "lm_score": -5.6, "user_score": 0.0},
+      {"text": "见闻", "syllable_key": "jian wen", "base_score": -6.5, "lm_score": -6.5, "user_score": 0.0}
+    ]
+  },
+  {
+    "id": "ctx_23_youhua_partial",
+    "context": "性能",
+    "keys": "ybh",
+    "scheme": "ziranma",
+    "expected": "优化",
+    "candidates": [
+      {"text": "优惠", "syllable_key": "you hui", "base_score": -5.0, "lm_score": -5.0, "user_score": 0.0},
+      {"text": "优化", "syllable_key": "you hua", "base_score": -5.6, "lm_score": -5.6, "user_score": 0.0},
+      {"text": "诱惑", "syllable_key": "you huo", "base_score": -6.4, "lm_score": -6.4, "user_score": 0.0}
+    ]
+  },
+  {
+    "id": "ctx_24_kaixiao_partial",
+    "context": "减少",
+    "keys": "klx",
+    "scheme": "ziranma",
+    "expected": "开销",
+    "candidates": [
+      {"text": "开心", "syllable_key": "kai xin", "base_score": -4.9, "lm_score": -4.9, "user_score": 0.0},
+      {"text": "开学", "syllable_key": "kai xue", "base_score": -5.3, "lm_score": -5.3, "user_score": 0.0},
+      {"text": "开销", "syllable_key": "kai xiao", "base_score": -5.8, "lm_score": -5.8, "user_score": 0.0}
+    ]
+  },
+  {
+    "id": "ctx_25_yanchi_partial",
+    "context": "减少",
+    "keys": "yji",
+    "scheme": "ziranma",
+    "expected": "延迟",
+    "candidates": [
+      {"text": "演出", "syllable_key": "yan chu", "base_score": -4.8, "lm_score": -4.8, "user_score": 0.0},
+      {"text": "延长", "syllable_key": "yan chang", "base_score": -5.1, "lm_score": -5.1, "user_score": 0.0},
+      {"text": "演唱", "syllable_key": "yan chang", "base_score": -5.3, "lm_score": -5.3, "user_score": 0.0},
+      {"text": "延迟", "syllable_key": "yan chi", "base_score": -5.9, "lm_score": -5.9, "user_score": 0.0}
+    ]
+  },
+  {
+    "id": "ctx_26_huiyi_partial",
+    "context": "参加",
+    "keys": "hvy",
+    "scheme": "ziranma",
+    "expected": "会议",
+    "candidates": [
+      {"text": "会员", "syllable_key": "hui yuan", "base_score": -4.9, "lm_score": -4.9, "user_score": 0.0},
+      {"text": "会议", "syllable_key": "hui yi", "base_score": -5.6, "lm_score": -5.6, "user_score": 0.0},
+      {"text": "会有", "syllable_key": "hui you", "base_score": -5.8, "lm_score": -5.8, "user_score": 0.0}
+    ]
+  },
+  {
+    "id": "ctx_27_fuwu",
+    "context": "启动",
+    "keys": "fuwu",
+    "scheme": "ziranma",
+    "expected": "服务",
+    "candidates": [
+      {"text": "服务", "syllable_key": "fu wu", "base_score": -5.0, "lm_score": -5.0, "user_score": 0.0},
+      {"text": "副物", "syllable_key": "fu wu", "base_score": -6.2, "lm_score": -6.2, "user_score": 0.0},
+      {"text": "服雾", "syllable_key": "fu wu", "base_score": -6.9, "lm_score": -6.9, "user_score": 0.0}
+    ]
+  },
+  {
+    "id": "ctx_28_wenti",
+    "context": "解决",
+    "keys": "wfti",
+    "scheme": "ziranma",
+    "expected": "问题",
+    "candidates": [
+      {"text": "问题", "syllable_key": "wen ti", "base_score": -5.0, "lm_score": -5.0, "user_score": 0.0},
+      {"text": "文体", "syllable_key": "wen ti", "base_score": -6.1, "lm_score": -6.1, "user_score": 0.0},
+      {"text": "稳提", "syllable_key": "wen ti", "base_score": -6.8, "lm_score": -6.8, "user_score": 0.0}
+    ]
+  },
+  {
+    "id": "ctx_29_xiaolv",
+    "context": "提高",
+    "keys": "xclv",
+    "scheme": "ziranma",
+    "expected": "效率",
+    "candidates": [
+      {"text": "效率", "syllable_key": "xiao lv", "base_score": -5.0, "lm_score": -5.0, "user_score": 0.0},
+      {"text": "小驴", "syllable_key": "xiao lv", "base_score": -6.1, "lm_score": -6.1, "user_score": 0.0},
+      {"text": "小吕", "syllable_key": "xiao lv", "base_score": -6.7, "lm_score": -6.7, "user_score": 0.0}
+    ]
+  },
+  {
+    "id": "ctx_30_cuowu",
+    "context": "检查",
+    "keys": "cowu",
+    "scheme": "ziranma",
+    "expected": "错误",
+    "candidates": [
+      {"text": "错误", "syllable_key": "cuo wu", "base_score": -5.0, "lm_score": -5.0, "user_score": 0.0},
+      {"text": "错位", "syllable_key": "cuo wei", "base_score": -6.1, "lm_score": -6.1, "user_score": 0.0},
+      {"text": "错我", "syllable_key": "cuo wo", "base_score": -6.7, "lm_score": -6.7, "user_score": 0.0}
+    ]
+  },
+  {
+    "id": "ctx_31_wendang",
+    "context": "查看",
+    "keys": "wfdh",
+    "scheme": "ziranma",
+    "expected": "文档",
+    "candidates": [
+      {"text": "文档", "syllable_key": "wen dang", "base_score": -5.0, "lm_score": -5.0, "user_score": 0.0},
+      {"text": "稳当", "syllable_key": "wen dang", "base_score": -6.2, "lm_score": -6.2, "user_score": 0.0},
+      {"text": "问档", "syllable_key": "wen dang", "base_score": -6.9, "lm_score": -6.9, "user_score": 0.0}
+    ]
+  },
+  {
+    "id": "ctx_32_anquan",
+    "context": "注意",
+    "keys": "ojqr",
+    "scheme": "ziranma",
+    "expected": "安全",
+    "candidates": [
+      {"text": "安全", "syllable_key": "an quan", "base_score": -5.0, "lm_score": -5.0, "user_score": 0.0},
+      {"text": "暗泉", "syllable_key": "an quan", "base_score": -6.4, "lm_score": -6.4, "user_score": 0.0},
+      {"text": "按权", "syllable_key": "an quan", "base_score": -6.9, "lm_score": -6.9, "user_score": 0.0}
+    ]
+  },
+  {
+    "id": "ctx_33_ziliao",
+    "context": "整理",
+    "keys": "zilc",
+    "scheme": "ziranma",
+    "expected": "资料",
+    "candidates": [
+      {"text": "资料", "syllable_key": "zi liao", "base_score": -5.0, "lm_score": -5.0, "user_score": 0.0},
+      {"text": "自料", "syllable_key": "zi liao", "base_score": -6.2, "lm_score": -6.2, "user_score": 0.0},
+      {"text": "自疗", "syllable_key": "zi liao", "base_score": -6.8, "lm_score": -6.8, "user_score": 0.0}
+    ]
+  },
+  {
+    "id": "ctx_34_ganxie",
+    "context": "非常",
+    "keys": "gjxx",
+    "scheme": "ziranma",
+    "expected": "感谢",
+    "candidates": [
+      {"text": "感谢", "syllable_key": "gan xie", "base_score": -5.0, "lm_score": -5.0, "user_score": 0.0},
+      {"text": "干些", "syllable_key": "gan xie", "base_score": -6.3, "lm_score": -6.3, "user_score": 0.0},
+      {"text": "敢写", "syllable_key": "gan xie", "base_score": -6.9, "lm_score": -6.9, "user_score": 0.0}
+    ]
+  },
+  {
+    "id": "ctx_35_yinqing",
+    "context": "输入法",
+    "keys": "ynqy",
+    "scheme": "ziranma",
+    "expected": "引擎",
+    "candidates": [
+      {"text": "引擎", "syllable_key": "yin qing", "base_score": -5.0, "lm_score": -5.0, "user_score": 0.0},
+      {"text": "隐情", "syllable_key": "yin qing", "base_score": -6.1, "lm_score": -6.1, "user_score": 0.0},
+      {"text": "阴晴", "syllable_key": "yin qing", "base_score": -6.6, "lm_score": -6.6, "user_score": 0.0}
+    ]
+  },
+  {
+    "id": "ctx_36_long_ctx_shuangpin",
+    "context": "我最近在学习编程，今天我想用",
+    "keys": "udpn",
+    "scheme": "ziranma",
+    "expected": "双拼",
+    "candidates": [
+      {"text": "双频", "syllable_key": "shuang pin", "base_score": -5.0, "lm_score": -5.0, "user_score": 0.0},
+      {"text": "双拼", "syllable_key": "shuang pin", "base_score": -5.8, "lm_score": -5.8, "user_score": 0.0},
+      {"text": "爽拼", "syllable_key": "shuang pin", "base_score": -6.3, "lm_score": -6.3, "user_score": 0.0},
+      {"text": "水瓶", "syllable_key": "shui ping", "base_score": -6.9, "lm_score": -6.9, "user_score": 0.0}
+    ]
+  }
+]

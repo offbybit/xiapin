@@ -145,6 +145,20 @@ func keyDisplayLabel(r rune) string {
 }
 
 func evalSequence(engine core.Engine, ctx string, keys string) EvalResult {
+	return evalSequenceWithWait(engine, ctx, keys, 0, nil)
+}
+
+func evalSequenceWithWait(engine core.Engine, ctx string, keys string, waitPause time.Duration, asyncCh <-chan core.Action) EvalResult {
+	if asyncCh != nil {
+		for {
+			select {
+			case <-asyncCh:
+			default:
+				goto drained
+			}
+		}
+	}
+drained:
 	engine.Reset()
 	if ctx != "" {
 		runeLen := len([]rune(ctx))
@@ -170,6 +184,25 @@ func evalSequence(engine core.Engine, ctx string, keys string) EvalResult {
 			committed = append(committed, act.CommitText)
 		}
 		lastAction = act
+	}
+
+	if waitPause > 0 && asyncCh != nil && lastAction.Type == core.ActionUpdate && lastAction.Preedit.RawASCII != "" {
+		timer := time.NewTimer(waitPause)
+	waitLoop:
+		for {
+			select {
+			case asyncAct := <-asyncCh:
+				if asyncAct.Type == core.ActionUpdate &&
+					asyncAct.Preedit.RawASCII == lastAction.Preedit.RawASCII &&
+					(lastAction.ComposeGen == 0 || asyncAct.ComposeGen == lastAction.ComposeGen) {
+					lastAction = asyncAct
+					break waitLoop
+				}
+			case <-timer.C:
+				break waitLoop
+			}
+		}
+		timer.Stop()
 	}
 
 	limit := len(lastAction.Candidates)
@@ -443,6 +476,8 @@ func run(args []string, stdin io.Reader, stdout io.Writer, interactive bool) err
 	jsonFlag := fs.Bool("json", false, "output structured JSON")
 	configFlag := fs.String("config", "", "path to config JSON file")
 	pageSizeFlag := fs.Int("page-size", 0, "candidate page size (1..10)")
+	rerankModeFlag := fs.String("rerank-mode", "", "override reranker mode (noop, c_abi, uds_http)")
+	waitPauseFlag := fs.Bool("wait-pause", false, "wait for async pause-mode rerank update in single-shot -keys mode")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -468,6 +503,22 @@ func run(args []string, stdin io.Reader, stdout io.Writer, interactive bool) err
 			return fmt.Errorf("unknown scheme %q (valid: %s)", *schemeFlag, availableSchemesList())
 		}
 		cfg.Scheme = s
+	}
+	if *rerankModeFlag != "" {
+		mode := config.RerankerMode(strings.ToLower(strings.TrimSpace(*rerankModeFlag)))
+		switch mode {
+		case config.RerankerModeNoop:
+			cfg.Reranker.Mode = mode
+			cfg.Reranker.Enabled = false
+		case config.RerankerModeCABI, config.RerankerModeUDSHTTP:
+			cfg.Reranker.Mode = mode
+			cfg.Reranker.Enabled = true
+			if cfg.Reranker.RerankWeight == 0 {
+				cfg.Reranker.RerankWeight = 1.0
+			}
+		default:
+			return fmt.Errorf("unknown rerank-mode %q (valid: noop, c_abi, uds_http)", *rerankModeFlag)
+		}
 	}
 	if *pageSizeFlag > 0 {
 		if *pageSizeFlag > 10 {
@@ -500,17 +551,49 @@ func run(args []string, stdin io.Reader, stdout io.Writer, interactive bool) err
 	}
 	defer u.Close()
 
-	engine, err := core.NewEngine(cfg, core.EngineDeps{
+	var asyncCh chan core.Action
+	deps := core.EngineDeps{
 		Dict: d,
 		User: u,
-	})
+	}
+	if *waitPauseFlag {
+		asyncCh = make(chan core.Action, 8)
+		deps.OnAsyncUpdate = func(act core.Action) {
+			select {
+			case asyncCh <- act:
+			default:
+				select {
+				case <-asyncCh:
+				default:
+				}
+				select {
+				case asyncCh <- act:
+				default:
+				}
+			}
+		}
+	}
+
+	engine, err := core.NewEngine(cfg, deps)
 	if err != nil {
 		return fmt.Errorf("create engine: %w", err)
 	}
 	defer engine.Close()
 
 	if *keysFlag != "" {
-		res := evalSequence(engine, *contextFlag, *keysFlag)
+		var waitDur time.Duration
+		if *waitPauseFlag {
+			pauseDelay := cfg.Reranker.PauseDelayMs
+			if pauseDelay <= 0 {
+				pauseDelay = 80
+			}
+			timeoutMs := cfg.Reranker.TimeoutMs
+			if timeoutMs <= 0 {
+				timeoutMs = 10
+			}
+			waitDur = time.Duration(pauseDelay+timeoutMs+50) * time.Millisecond
+		}
+		res := evalSequenceWithWait(engine, *contextFlag, *keysFlag, waitDur, asyncCh)
 		if *jsonFlag {
 			enc := json.NewEncoder(stdout)
 			enc.SetEscapeHTML(false)

@@ -165,6 +165,8 @@ type EngineService struct {
 	lastMode          core.InputMode
 	lastPunc          core.PuncMode
 	lastScheme        string
+	lastRawASCII      string
+	lastComposeGen    uint64
 	propsRegistered   bool
 	closed            bool
 }
@@ -175,16 +177,25 @@ func NewEngineService(path dbus.ObjectPath, emitter SignalEmitter, eng core.Engi
 		logger = log.New(io.Discard, "", 0)
 	}
 	st := eng.State()
-	return &EngineService{
-		path:       path,
-		emitter:    emitter,
-		core:       eng,
-		debug:      debug,
-		logger:     logger,
-		lastMode:   st.Mode,
-		lastPunc:   st.Punc,
-		lastScheme: st.SchemeName,
+	var gen uint64
+	if gp, ok := eng.(core.ComposeGenProvider); ok {
+		gen = gp.ComposeGen()
 	}
+	svc := &EngineService{
+		path:           path,
+		emitter:        emitter,
+		core:           eng,
+		debug:          debug,
+		logger:         logger,
+		lastMode:       st.Mode,
+		lastPunc:       st.Punc,
+		lastScheme:     st.SchemeName,
+		lastComposeGen: gen,
+	}
+	if notifier, ok := eng.(core.AsyncUpdateNotifier); ok {
+		notifier.SetAsyncUpdateHandler(svc.handleAsyncUpdate)
+	}
+	return svc
 }
 
 // Export registers all IBus engine interfaces at e.path on conn.
@@ -348,6 +359,10 @@ func (e *EngineService) FocusInId(objectPath, client string) *dbus.Error {
 		clientID = objectPath
 	}
 	e.core.FocusIn(clientID)
+	e.lastRawASCII = ""
+	if gp, ok := e.core.(core.ComposeGenProvider); ok {
+		e.lastComposeGen = gp.ComposeGen()
+	}
 	e.emitRequireSurroundingTextLocked()
 	e.emitRegisterPropertiesLocked()
 	if e.debug {
@@ -367,6 +382,10 @@ func (e *EngineService) FocusOutId(objectPath string) *dbus.Error {
 	defer e.mu.Unlock()
 	e.hasFocus = false
 	e.core.FocusOut(objectPath)
+	e.lastRawASCII = ""
+	if gp, ok := e.core.(core.ComposeGenProvider); ok {
+		e.lastComposeGen = gp.ComposeGen()
+	}
 	e.hideUILocked()
 	if e.debug {
 		e.logger.Printf("FocusOut obj=%q", objectPath)
@@ -525,6 +544,12 @@ func (e *EngineService) PropertyActivate(name string, state uint32) *dbus.Error 
 				}
 				return dbus.MakeFailedError(err)
 			}
+			if !e.core.State().Composing {
+				e.lastRawASCII = ""
+			}
+			if gp, ok := e.core.(core.ComposeGenProvider); ok {
+				e.lastComposeGen = gp.ComposeGen()
+			}
 			e.emitRegisterPropertiesLocked()
 		}
 	}
@@ -559,7 +584,39 @@ func (e *EngineService) emit(signal string, args ...interface{}) {
 	}
 }
 
+func (e *EngineService) handleAsyncUpdate(act core.Action) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	if e.closed || e.core == nil {
+		return
+	}
+	if act.Type != core.ActionUpdate || act.Preedit.RawASCII == "" {
+		return
+	}
+	if !e.core.State().Composing {
+		return
+	}
+	if act.Preedit.RawASCII != e.lastRawASCII {
+		return
+	}
+	if gp, ok := e.core.(core.ComposeGenProvider); ok {
+		curGen := gp.ComposeGen()
+		if act.ComposeGen != e.lastComposeGen || act.ComposeGen != curGen {
+			return
+		}
+	}
+	e.applyActionLocked(act)
+}
+
 func (e *EngineService) applyActionLocked(act core.Action) {
+	e.lastRawASCII = act.Preedit.RawASCII
+	if gp, ok := e.core.(core.ComposeGenProvider); ok {
+		e.lastComposeGen = gp.ComposeGen()
+	} else {
+		e.lastComposeGen = act.ComposeGen
+	}
+
 	if act.CommitText != "" {
 		e.emit("CommitText", NewIBusTextVariant(act.CommitText))
 	}

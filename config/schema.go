@@ -2,6 +2,7 @@ package config
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -69,12 +70,35 @@ type ContextConfig struct {
 	MaxSurroundingLen int  `json:"max_surrounding_len"` // default 128
 }
 
+type RerankerMode string
+
+const (
+	RerankerModeNoop    RerankerMode = "noop"
+	RerankerModeCABI    RerankerMode = "c_abi"
+	RerankerModeUDSHTTP RerankerMode = "uds_http"
+)
+
+type RerankerTriggerMode string
+
+const (
+	TriggerPerKey RerankerTriggerMode = "per_key"
+	TriggerPause  RerankerTriggerMode = "pause"
+)
+
 type RerankerConfig struct {
-	Enabled      bool    `json:"enabled"`       // default false in Phase 1 (noop)
-	TimeoutMs    int     `json:"timeout_ms"`    // default 50
-	TopK         int     `json:"top_k"`         // default 16
-	BaseWeight   float64 `json:"base_weight"`   // default 1.0
-	RerankWeight float64 `json:"rerank_weight"` // default 0.0 in Phase 1 noop
+	Enabled      bool                `json:"enabled"`        // default false in Phase 1 (noop)
+	Mode         RerankerMode        `json:"mode"`           // "noop" (default), "c_abi", "uds_http"
+	TriggerMode  RerankerTriggerMode `json:"trigger_mode"`   // "per_key" (default), "pause"
+	PauseDelayMs int                 `json:"pause_delay_ms"` // default 80 (used when trigger_mode == "pause")
+	TimeoutMs    int                 `json:"timeout_ms"`     // default 10 (hard fuse timeout ms)
+	TopK         int                 `json:"top_k"`          // default 16
+	BaseWeight   float64             `json:"base_weight"`    // default 1.0
+	RerankWeight float64             `json:"rerank_weight"`  // default 0.0
+	ModelPath    string              `json:"model_path"`     // optional model path for c_abi (~/ expanded)
+	UDSSocket    string              `json:"uds_socket"`     // Unix socket path for uds_http (~/ expanded)
+	HTTPEndpoint string              `json:"http_endpoint"`  // HTTP endpoint e.g. "http://127.0.0.1:18080/rerank"
+	MaxFailures  int                 `json:"max_failures"`   // default 3 (circuit breaker trip threshold)
+	CooldownMs   int                 `json:"cooldown_ms"`    // default 2000 (circuit breaker open cooldown ms)
 }
 
 type PathsConfig struct {
@@ -486,10 +510,15 @@ func DefaultConfig() Config {
 		},
 		Reranker: RerankerConfig{
 			Enabled:      false,
-			TimeoutMs:    50,
+			Mode:         RerankerModeNoop,
+			TriggerMode:  TriggerPerKey,
+			PauseDelayMs: 80,
+			TimeoutMs:    10,
 			TopK:         16,
 			BaseWeight:   1.0,
 			RerankWeight: 0.0,
+			MaxFailures:  3,
+			CooldownMs:   2000,
 		},
 		Paths: PathsConfig{
 			DictPath:   filepath.Join(home, ".local", "share", "shuangpin", "shuangpin.dict"),
@@ -570,6 +599,47 @@ func LoadConfig(path string) (Config, error) {
 	cfg.Paths.UserDBPath = expandHome(cfg.Paths.UserDBPath)
 	cfg.Paths.ConfigPath = expandHome(cfg.Paths.ConfigPath)
 	cfg.Paths.LogPath = expandHome(cfg.Paths.LogPath)
+
+	cfg.Reranker.Mode = RerankerMode(strings.ToLower(strings.TrimSpace(string(cfg.Reranker.Mode))))
+	if cfg.Reranker.Mode == "" {
+		cfg.Reranker.Mode = RerankerModeNoop
+	}
+	switch cfg.Reranker.Mode {
+	case RerankerModeNoop, RerankerModeCABI, RerankerModeUDSHTTP:
+	default:
+		return cfg, fmt.Errorf("invalid reranker.mode %q: must be one of %q, %q, %q",
+			cfg.Reranker.Mode, RerankerModeNoop, RerankerModeCABI, RerankerModeUDSHTTP)
+	}
+
+	cfg.Reranker.TriggerMode = RerankerTriggerMode(strings.ToLower(strings.TrimSpace(string(cfg.Reranker.TriggerMode))))
+	if cfg.Reranker.TriggerMode == "" {
+		cfg.Reranker.TriggerMode = TriggerPerKey
+	}
+	switch cfg.Reranker.TriggerMode {
+	case TriggerPerKey, TriggerPause:
+	default:
+		return cfg, fmt.Errorf("invalid reranker.trigger_mode %q: must be one of %q, %q",
+			cfg.Reranker.TriggerMode, TriggerPerKey, TriggerPause)
+	}
+
+	if cfg.Reranker.TimeoutMs <= 0 {
+		cfg.Reranker.TimeoutMs = 10
+	}
+	if cfg.Reranker.PauseDelayMs <= 0 {
+		cfg.Reranker.PauseDelayMs = 80
+	}
+	if cfg.Reranker.TopK <= 0 {
+		cfg.Reranker.TopK = 16
+	}
+	if cfg.Reranker.MaxFailures <= 0 {
+		cfg.Reranker.MaxFailures = 3
+	}
+	if cfg.Reranker.CooldownMs <= 0 {
+		cfg.Reranker.CooldownMs = 2000
+	}
+	cfg.Reranker.ModelPath = expandHome(cfg.Reranker.ModelPath)
+	cfg.Reranker.UDSSocket = expandHome(cfg.Reranker.UDSSocket)
+
 	return cfg, nil
 }
 

@@ -82,10 +82,6 @@ func main() {
 	}
 	defer func() { _ = conn.Close() }()
 
-	if err := ibus.RequestBusName(conn, ibus.BusServiceName); err != nil {
-		logger.Fatalf("failed to acquire D-Bus name: %v", err)
-	}
-
 	factory := ibus.NewFactory(conn, func(name string) (core.Engine, error) {
 		if debug {
 			logger.Printf("creating core.Engine for %q (scheme=%s)", name, cfg.Scheme.Name)
@@ -99,6 +95,10 @@ func main() {
 
 	if err := factory.Export(); err != nil {
 		logger.Fatalf("failed to export IBus factory: %v", err)
+	}
+
+	if err := ibus.RequestBusName(conn, ibus.BusServiceName); err != nil {
+		logger.Fatalf("failed to acquire D-Bus name: %v", err)
 	}
 
 	if !*ibusFlag {

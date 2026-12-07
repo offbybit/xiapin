@@ -2,9 +2,13 @@ package core
 
 import (
 	stdctx "context"
+	"errors"
 	"fmt"
+	"io"
+	"math"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -61,6 +65,11 @@ type normalizedKey struct {
 }
 
 type engineImpl struct {
+	reloadMu   sync.Mutex
+	stateMu    sync.Mutex
+	composeGen uint64
+	closed     bool
+
 	cfg         config.Config
 	deps        EngineDeps
 	schemeTable *shuangpin.SchemeTable
@@ -79,6 +88,9 @@ type engineImpl struct {
 	segments   []Segment
 	candidates []Candidate
 	candMeta   []decoder.CandidateMeta
+	candBufs   [2][]Candidate
+	metaBufs   [2][]decoder.CandidateMeta
+	activeBuf  int
 
 	shiftPressedAlone bool
 	puncMap           map[byte][2]string
@@ -102,6 +114,16 @@ type engineImpl struct {
 	reloadBind      keyBinding
 	hasReloadBind   bool
 
+	// Reranker lifecycle & async pause scheduler
+	injectedReranker  reranker.Reranker
+	ownedReranker     reranker.Reranker
+	fuseWrapper       *reranker.FuseReranker
+	ownsFuseWrapper   bool
+	activeReranker    reranker.Reranker
+	pauseScheduler    *reranker.PauseScheduler
+	hasPauseScheduled bool
+	onAsyncUpdate     func(Action)
+
 	// Reusable reranker buffers
 	rerankCands  []reranker.RerankCandidate
 	rerankScores []reranker.RerankScore
@@ -113,6 +135,12 @@ type engineImpl struct {
 
 	deletedLocal map[string]bool
 }
+
+var (
+	_ Engine              = (*engineImpl)(nil)
+	_ AsyncUpdateNotifier = (*engineImpl)(nil)
+	_ ComposeGenProvider  = (*engineImpl)(nil)
+)
 
 type deleteChecker interface {
 	IsDeleted(text, syllableKey string) bool
@@ -215,8 +243,39 @@ func NewEngine(cfg config.Config, deps EngineDeps) (Engine, error) {
 	if err != nil {
 		return nil, err
 	}
-	if deps.Reranker == nil {
-		deps.Reranker = reranker.NoopReranker{}
+
+	var (
+		injectedReranker reranker.Reranker
+		ownedReranker    reranker.Reranker
+		fuseWrapper      *reranker.FuseReranker
+		ownsFuseWrapper  bool
+		activeReranker   reranker.Reranker
+	)
+	if deps.Reranker != nil && deps.Reranker.Name() != "noop" {
+		injectedReranker = deps.Reranker
+		if fr, ok := deps.Reranker.(*reranker.FuseReranker); ok {
+			fuseWrapper = fr
+			ownsFuseWrapper = false
+			activeReranker = fr
+		} else {
+			fuseWrapper = reranker.NewFuseReranker(deps.Reranker, fuseConfigFromRerankerConfig(cfg.Reranker, false))
+			ownsFuseWrapper = true
+			activeReranker = fuseWrapper
+		}
+	} else {
+		rr, owns, err := buildReranker(cfg.Reranker)
+		if err != nil {
+			return nil, err
+		}
+		if owns {
+			fr := rr.(*reranker.FuseReranker)
+			ownedReranker = fr
+			fuseWrapper = fr
+			ownsFuseWrapper = true
+			activeReranker = fr
+		} else {
+			activeReranker = rr
+		}
 	}
 
 	var db *dictBridge
@@ -228,28 +287,58 @@ func NewEngine(cfg config.Config, deps EngineDeps) (Engine, error) {
 		ub = &userBridge{user: deps.User, buf: make([]UserEntry, 0, 32)}
 	}
 
+	bufA := make([]Candidate, 0, 32)
+	bufB := make([]Candidate, 0, 32)
+	metaA := make([]decoder.CandidateMeta, 0, 32)
+	metaB := make([]decoder.CandidateMeta, 0, 32)
+
 	e := &engineImpl{
-		cfg:          cfg,
-		deps:         deps,
-		schemeTable:  tbl,
-		decoder:      decoder.NewDecoder(cfg.Decoder),
-		context:      context.NewTracker(cfg.Context),
-		mode:         ModeChinese,
-		width:        WidthHalf,
-		punc:         PuncChinese,
-		puncMap:      config.DefaultPunctuationMap(),
-		rerankCands:  make([]reranker.RerankCandidate, 0, 32),
-		rerankScores: make([]reranker.RerankScore, 0, 32),
-		fusedScores:  make([]reranker.RerankScore, 0, 32),
-		candRank:     make([]int, 0, 32),
-		dictBridge:   db,
-		userBridge:   ub,
+		composeGen:       1,
+		cfg:              cfg,
+		deps:             deps,
+		schemeTable:      tbl,
+		decoder:          decoder.NewDecoder(cfg.Decoder),
+		context:          context.NewTracker(cfg.Context),
+		mode:             ModeChinese,
+		width:            WidthHalf,
+		punc:             PuncChinese,
+		puncMap:          config.DefaultPunctuationMap(),
+		candBufs:         [2][]Candidate{bufA, bufB},
+		metaBufs:         [2][]decoder.CandidateMeta{metaA, metaB},
+		candidates:       bufA,
+		candMeta:         metaA,
+		injectedReranker: injectedReranker,
+		ownedReranker:    ownedReranker,
+		fuseWrapper:      fuseWrapper,
+		ownsFuseWrapper:  ownsFuseWrapper,
+		activeReranker:   activeReranker,
+		pauseScheduler:   reranker.NewPauseScheduler(),
+		onAsyncUpdate:    deps.OnAsyncUpdate,
+		rerankCands:      make([]reranker.RerankCandidate, 0, 32),
+		rerankScores:     make([]reranker.RerankScore, 0, 32),
+		fusedScores:      make([]reranker.RerankScore, 0, 32),
+		candRank:         make([]int, 0, 32),
+		dictBridge:       db,
+		userBridge:       ub,
 	}
-	e.applyConfigDefaultsAndBindings()
+	e.applyConfigDefaultsAndBindingsLocked()
 	return e, nil
 }
 
-func (e *engineImpl) applyConfigDefaultsAndBindings() {
+func (e *engineImpl) SetAsyncUpdateHandler(fn func(Action)) {
+	e.stateMu.Lock()
+	e.onAsyncUpdate = fn
+	e.stateMu.Unlock()
+}
+
+func (e *engineImpl) ComposeGen() uint64 {
+	e.stateMu.Lock()
+	gen := e.composeGen
+	e.stateMu.Unlock()
+	return gen
+}
+
+func (e *engineImpl) applyConfigDefaultsAndBindingsLocked() {
 	ps := e.cfg.Keymap.PageSize
 	if ps <= 0 {
 		ps = 5
@@ -289,6 +378,46 @@ func (e *engineImpl) applyConfigDefaultsAndBindings() {
 func (e *engineImpl) ProcessKey(ev KeyEvent) Action {
 	nk := normalizeKeyEvent(ev)
 
+	e.stateMu.Lock()
+	if e.closed {
+		e.stateMu.Unlock()
+		return Action{Type: ActionNone}
+	}
+
+	// Handle Ctrl+5 / reload hotkey outside stateMu for file I/O & backend rebuild.
+	if !nk.isRelease && nk.canonName != "Shift_L" && !isModifierKeyval(nk.keyval) &&
+		!matchesAnyBinding(nk, e.toggleCNENBinds) &&
+		!(e.hasTogglePunc && matchesBinding(nk, e.togglePuncBind)) &&
+		!(e.hasToggleWidth && matchesBinding(nk, e.toggleWidthBind)) &&
+		e.hasReloadBind && matchesBinding(nk, e.reloadBind) {
+		e.shiftPressedAlone = false
+		cfgPath := e.cfg.Paths.ConfigPath
+		e.stateMu.Unlock()
+
+		if cfgPath != "" {
+			if loaded, err := config.LoadConfig(cfgPath); err == nil {
+				if err := e.ReloadConfig(loaded); err == nil {
+					e.stateMu.Lock()
+					act := e.makeModeChangedActionLocked()
+					act.StatusMessage = "配置已重新加载"
+					e.stateMu.Unlock()
+					return act
+				}
+			}
+		}
+		e.stateMu.Lock()
+		act := e.makeModeChangedActionLocked()
+		act.StatusMessage = "配置重载完成"
+		e.stateMu.Unlock()
+		return act
+	}
+
+	act := e.processKeyLocked(nk)
+	e.stateMu.Unlock()
+	return act
+}
+
+func (e *engineImpl) processKeyLocked(nk normalizedKey) Action {
 	// 1. Shift_L single-tap CN/EN toggle state tracking.
 	if nk.canonName == "Shift_L" {
 		if !nk.isRelease {
@@ -297,21 +426,21 @@ func (e *engineImpl) ProcessKey(ev KeyEvent) Action {
 			} else {
 				e.shiftPressedAlone = false
 			}
-			return e.makeForwardAction()
+			return e.makeForwardActionLocked()
 		}
 		triggered := e.shiftPressedAlone &&
 			(nk.mods&^(ModShift|ModRelease|ModLock)) == 0 &&
 			e.hasShiftLSingleTapBinding()
 		e.shiftPressedAlone = false
 		if triggered {
-			return e.ToggleMode()
+			return e.toggleModeLocked()
 		}
-		return e.makeNoneAction()
+		return e.makeNoneActionLocked()
 	}
 
 	// Ignore key release events for all other keys.
 	if nk.isRelease {
-		return e.makeNoneAction()
+		return e.makeNoneActionLocked()
 	}
 
 	// Any other key press cancels Shift_L single-tap detection.
@@ -319,86 +448,72 @@ func (e *engineImpl) ProcessKey(ev KeyEvent) Action {
 
 	// Ignore pure modifier presses so they don't disturb composition or context.
 	if isModifierKeyval(nk.keyval) {
-		return e.makeForwardAction()
+		return e.makeForwardActionLocked()
 	}
 
 	// 2. Global hotkeys.
 	if matchesAnyBinding(nk, e.toggleCNENBinds) {
-		return e.ToggleMode()
+		return e.toggleModeLocked()
 	}
 	if e.hasTogglePunc && matchesBinding(nk, e.togglePuncBind) {
-		return e.TogglePunc()
+		return e.togglePuncLocked()
 	}
 	if e.hasToggleWidth && matchesBinding(nk, e.toggleWidthBind) {
-		return e.ToggleWidth()
-	}
-	if e.hasReloadBind && matchesBinding(nk, e.reloadBind) {
-		if e.cfg.Paths.ConfigPath != "" {
-			if loaded, err := config.LoadConfig(e.cfg.Paths.ConfigPath); err == nil {
-				if err := e.ReloadConfig(loaded); err == nil {
-					act := e.makeModeChangedAction()
-					act.StatusMessage = "配置已重新加载"
-					return act
-				}
-			}
-		}
-		act := e.makeModeChangedAction()
-		act.StatusMessage = "配置重载完成"
-		return act
+		return e.toggleWidthLocked()
 	}
 	if matchesAnyBinding(nk, e.deleteWordBinds) {
 		if e.isComposing() && len(e.candidates) > 0 {
-			return e.DeleteSelectedUserWord(-1)
+			return e.deleteSelectedUserWordLocked(-1)
 		}
-		return e.makeForwardAction()
+		return e.makeForwardActionLocked()
 	}
 
 	// 3. Pass through any remaining Ctrl/Alt/Super chords.
 	if (nk.mods & (ModControl | ModAlt | ModSuper)) != 0 {
-		return e.makeForwardAction()
+		return e.makeForwardActionLocked()
 	}
 
 	// 4. English Mode handling.
 	if e.mode == ModeEnglish {
-		return e.processEnglishMode(nk)
+		return e.processEnglishModeLocked(nk)
 	}
 
 	// 5. Chinese Mode handling.
-	return e.processChineseMode(nk)
+	return e.processChineseModeLocked(nk)
 }
 
-func (e *engineImpl) processEnglishMode(nk normalizedKey) Action {
+func (e *engineImpl) processEnglishModeLocked(nk normalizedKey) Action {
 	switch nk.keyval {
 	case keysymBackSpace:
 		e.context.PopRune()
 		e.resetAutoPhrase()
-		return e.makeForwardAction()
+		return e.makeForwardActionLocked()
 	case keysymReturn, keysymKPEnter, keysymLeft, keysymRight, keysymUp, keysymDown, keysymHome, keysymEnd, keysymPageUp, keysymPageDown:
 		e.context.Clear()
 		e.resetAutoPhrase()
-		return e.makeForwardAction()
+		return e.makeForwardActionLocked()
 	}
 	if e.width == WidthFull {
 		if nk.char == ' ' {
 			e.context.AppendCommitted("\u3000")
 			e.resetAutoPhrase()
-			return e.makeCommitAction("\u3000")
+			return e.makeCommitActionLocked("\u3000")
 		}
 		if nk.char >= 0x21 && nk.char <= 0x7E {
 			fw := toFullWidth(byte(nk.char))
 			e.context.AppendCommitted(fw)
 			e.resetAutoPhrase()
-			return e.makeCommitAction(fw)
+			return e.makeCommitActionLocked(fw)
 		}
 	}
 	if nk.char >= 0x20 && nk.char <= 0x7E {
 		e.context.AppendCommitted(string(nk.char))
 		e.resetAutoPhrase()
 	}
-	return e.makeForwardAction()
+	return e.makeForwardActionLocked()
 }
 
-func (e *engineImpl) processChineseMode(nk normalizedKey) Action {
+func (e *engineImpl) processChineseModeLocked(nk normalizedKey) Action {
 	// Navigation & Editing keys
 	switch nk.keyval {
 	case keysymBackSpace:
@@ -406,19 +521,19 @@ func (e *engineImpl) processChineseMode(nk normalizedKey) Action {
 			e.rawASCII = e.rawASCII[:len(e.rawASCII)-1]
 			e.pageIndex = 0
 			e.cursorInPage = 0
-			e.redecode()
-			return e.makeUpdateAction()
+			e.redecodeLocked()
+			return e.makeUpdateActionLocked()
 		}
 		e.context.PopRune()
 		e.resetAutoPhrase()
-		return e.makeForwardAction()
+		return e.makeForwardActionLocked()
 
 	case keysymEscape:
 		if e.isComposing() {
-			e.clearPreedit()
-			return e.makeUpdateAction()
+			e.clearPreeditLocked()
+			return e.makeUpdateActionLocked()
 		}
-		return e.makeForwardAction()
+		return e.makeForwardActionLocked()
 
 	case keysymReturn, keysymKPEnter:
 		e.context.Clear()
@@ -430,18 +545,18 @@ func (e *engineImpl) processChineseMode(nk normalizedKey) Action {
 				e.recordCommit(cand)
 				text = cand.Text
 			}
-			e.clearPreedit()
-			return e.makeCommitAction(text)
+			e.clearPreeditLocked()
+			return e.makeCommitActionLocked(text)
 		}
-		return e.makeForwardAction()
+		return e.makeForwardActionLocked()
 
 	case keysymLeft, keysymRight, keysymHome, keysymEnd:
 		if e.isComposing() {
-			return e.makeUpdateAction()
+			return e.makeUpdateActionLocked()
 		}
 		e.context.Clear()
 		e.resetAutoPhrase()
-		return e.makeForwardAction()
+		return e.makeForwardActionLocked()
 	}
 
 	// Commit key (Space)
@@ -451,42 +566,42 @@ func (e *engineImpl) processChineseMode(nk normalizedKey) Action {
 				raw := e.rawASCII
 				e.context.AppendCommitted(raw)
 				e.resetAutoPhrase()
-				e.clearPreedit()
-				return e.makeCommitAction(raw)
+				e.clearPreeditLocked()
+				return e.makeCommitActionLocked(raw)
 			}
-			return e.SelectCandidate(e.cursorInPage)
+			return e.selectCandidateLocked(e.cursorInPage)
 		}
 		e.resetAutoPhrase()
 		if e.width == WidthFull {
 			e.context.AppendCommitted("\u3000")
-			return e.makeCommitAction("\u3000")
+			return e.makeCommitActionLocked("\u3000")
 		}
 		e.context.AppendCommitted(" ")
-		return e.makeForwardAction()
+		return e.makeForwardActionLocked()
 	}
 
 	// Page / Cursor navigation when composing
 	if e.isComposing() {
 		switch nk.keyval {
 		case keysymUp:
-			return e.CursorUp()
+			return e.cursorUpLocked()
 		case keysymDown:
-			return e.CursorDown()
+			return e.cursorDownLocked()
 		case keysymPageUp:
-			return e.PageUp()
+			return e.pageUpLocked()
 		case keysymPageDown:
-			return e.PageDown()
+			return e.pageDownLocked()
 		}
 		if matchesAnyBinding(nk, e.prevPageBinds) {
-			return e.PageUp()
+			return e.pageUpLocked()
 		}
 		if matchesAnyBinding(nk, e.nextPageBinds) {
-			return e.PageDown()
+			return e.pageDownLocked()
 		}
 	} else if nk.keyval == keysymUp || nk.keyval == keysymDown || nk.keyval == keysymPageUp || nk.keyval == keysymPageDown {
 		e.context.Clear()
 		e.resetAutoPhrase()
-		return e.makeForwardAction()
+		return e.makeForwardActionLocked()
 	}
 
 	// Candidate selection keys (e.g. '1'..'5') when composing
@@ -497,7 +612,7 @@ func (e *engineImpl) processChineseMode(nk normalizedKey) Action {
 		}
 		for i := 0; i < selLimit; i++ {
 			if rune(e.cfg.Keymap.SelectKeys[i]) == nk.char {
-				return e.SelectCandidate(i)
+				return e.selectCandidateLocked(i)
 			}
 		}
 	}
@@ -508,10 +623,10 @@ func (e *engineImpl) processChineseMode(nk normalizedKey) Action {
 			e.rawASCII += ";"
 			e.pageIndex = 0
 			e.cursorInPage = 0
-			e.redecode()
-			return e.makeUpdateAction()
+			e.redecodeLocked()
+			return e.makeUpdateActionLocked()
 		}
-		return e.handlePrintableChar(';')
+		return e.handlePrintableCharLocked(';')
 	}
 
 	// Apostrophe '\'' explicit syllable separator when composing
@@ -521,11 +636,11 @@ func (e *engineImpl) processChineseMode(nk normalizedKey) Action {
 				e.rawASCII += "'"
 				e.pageIndex = 0
 				e.cursorInPage = 0
-				e.redecode()
+				e.redecodeLocked()
 			}
-			return e.makeUpdateAction()
+			return e.makeUpdateActionLocked()
 		}
-		return e.handlePrintableChar('\'')
+		return e.handlePrintableCharLocked('\'')
 	}
 
 	// Lowercase Shuangpin letter input 'a'..'z'
@@ -533,19 +648,19 @@ func (e *engineImpl) processChineseMode(nk normalizedKey) Action {
 		e.rawASCII += string(nk.char)
 		e.pageIndex = 0
 		e.cursorInPage = 0
-		e.redecode()
-		return e.makeUpdateAction()
+		e.redecodeLocked()
+		return e.makeUpdateActionLocked()
 	}
 
 	// Printable ASCII (uppercase letters, digits not composing, punctuation)
 	if nk.char >= 0x21 && nk.char <= 0x7E {
-		return e.handlePrintableChar(byte(nk.char))
+		return e.handlePrintableCharLocked(byte(nk.char))
 	}
 
-	return e.makeForwardAction()
+	return e.makeForwardActionLocked()
 }
 
-func (e *engineImpl) handlePrintableChar(b byte) Action {
+func (e *engineImpl) handlePrintableCharLocked(b byte) Action {
 	puncStr, mapped := e.mapPunctuation(b)
 
 	if e.isComposing() {
@@ -558,7 +673,7 @@ func (e *engineImpl) handlePrintableChar(b byte) Action {
 			prefix = e.rawASCII
 			e.context.AppendCommitted(prefix)
 		}
-		e.clearPreedit()
+		e.clearPreeditLocked()
 		e.resetAutoPhrase()
 
 		var suffix string
@@ -570,21 +685,21 @@ func (e *engineImpl) handlePrintableChar(b byte) Action {
 			suffix = string(b)
 		}
 		e.context.AppendCommitted(suffix)
-		return e.makeCommitAction(prefix + suffix)
+		return e.makeCommitActionLocked(prefix + suffix)
 	}
 
 	e.resetAutoPhrase()
 	if mapped {
 		e.context.AppendCommitted(puncStr)
-		return e.makeCommitAction(puncStr)
+		return e.makeCommitActionLocked(puncStr)
 	}
 	if e.width == WidthFull {
 		fw := toFullWidth(b)
 		e.context.AppendCommitted(fw)
-		return e.makeCommitAction(fw)
+		return e.makeCommitActionLocked(fw)
 	}
 	e.context.AppendCommitted(string(b))
-	return e.makeForwardAction()
+	return e.makeForwardActionLocked()
 }
 
 func (e *engineImpl) mapPunctuation(b byte) (string, bool) {
@@ -616,21 +731,35 @@ func (e *engineImpl) mapPunctuation(b byte) (string, bool) {
 }
 
 func (e *engineImpl) SelectCandidate(index int) Action {
+	e.stateMu.Lock()
+	act := e.selectCandidateLocked(index)
+	e.stateMu.Unlock()
+	return act
+}
+
+func (e *engineImpl) selectCandidateLocked(index int) Action {
 	if index < 0 || index >= e.pageSize {
 		if e.isComposing() {
-			return e.makeUpdateAction()
+			return e.makeUpdateActionLocked()
 		}
-		return e.makeNoneAction()
+		return e.makeNoneActionLocked()
 	}
-	return e.SelectAbsolute(e.pageIndex*e.pageSize + index)
+	return e.selectAbsoluteLocked(e.pageIndex*e.pageSize + index)
 }
 
 func (e *engineImpl) SelectAbsolute(index int) Action {
+	e.stateMu.Lock()
+	act := e.selectAbsoluteLocked(index)
+	e.stateMu.Unlock()
+	return act
+}
+
+func (e *engineImpl) selectAbsoluteLocked(index int) Action {
 	if !e.isComposing() {
-		return e.makeNoneAction()
+		return e.makeNoneActionLocked()
 	}
 	if index < 0 || index >= len(e.candidates) {
-		return e.makeUpdateAction()
+		return e.makeUpdateActionLocked()
 	}
 	cand := e.candidates[index]
 	rawEnd := len(e.rawASCII)
@@ -641,42 +770,63 @@ func (e *engineImpl) SelectAbsolute(index int) Action {
 
 	rem := strings.TrimLeft(e.rawASCII[rawEnd:], "'")
 	if rem == "" {
-		e.clearPreedit()
-		return e.makeCommitAction(cand.Text)
+		e.clearPreeditLocked()
+		return e.makeCommitActionLocked(cand.Text)
 	}
 	e.rawASCII = rem
 	e.pageIndex = 0
 	e.cursorInPage = 0
-	e.redecode()
-	return e.makeCommitAction(cand.Text)
+	e.redecodeLocked()
+	return e.makeCommitActionLocked(cand.Text)
 }
 
 func (e *engineImpl) PageUp() Action {
+	e.stateMu.Lock()
+	act := e.pageUpLocked()
+	e.stateMu.Unlock()
+	return act
+}
+
+func (e *engineImpl) pageUpLocked() Action {
 	if !e.isComposing() || len(e.candidates) == 0 {
-		return e.makeNoneAction()
+		return e.makeNoneActionLocked()
 	}
 	if e.pageIndex > 0 {
 		e.pageIndex--
 		e.cursorInPage = 0
 	}
-	return e.makeUpdateAction()
+	return e.makeUpdateActionLocked()
 }
 
 func (e *engineImpl) PageDown() Action {
+	e.stateMu.Lock()
+	act := e.pageDownLocked()
+	e.stateMu.Unlock()
+	return act
+}
+
+func (e *engineImpl) pageDownLocked() Action {
 	if !e.isComposing() || len(e.candidates) == 0 {
-		return e.makeNoneAction()
+		return e.makeNoneActionLocked()
 	}
 	maxPage := (len(e.candidates) - 1) / e.pageSize
 	if e.pageIndex < maxPage {
 		e.pageIndex++
 		e.cursorInPage = 0
 	}
-	return e.makeUpdateAction()
+	return e.makeUpdateActionLocked()
 }
 
 func (e *engineImpl) CursorUp() Action {
+	e.stateMu.Lock()
+	act := e.cursorUpLocked()
+	e.stateMu.Unlock()
+	return act
+}
+
+func (e *engineImpl) cursorUpLocked() Action {
 	if !e.isComposing() || len(e.candidates) == 0 {
-		return e.makeNoneAction()
+		return e.makeNoneActionLocked()
 	}
 	total := len(e.candidates)
 	abs := e.pageIndex*e.pageSize + e.cursorInPage - 1
@@ -685,12 +835,19 @@ func (e *engineImpl) CursorUp() Action {
 	}
 	e.pageIndex = abs / e.pageSize
 	e.cursorInPage = abs % e.pageSize
-	return e.makeUpdateAction()
+	return e.makeUpdateActionLocked()
 }
 
 func (e *engineImpl) CursorDown() Action {
+	e.stateMu.Lock()
+	act := e.cursorDownLocked()
+	e.stateMu.Unlock()
+	return act
+}
+
+func (e *engineImpl) cursorDownLocked() Action {
 	if !e.isComposing() || len(e.candidates) == 0 {
-		return e.makeNoneAction()
+		return e.makeNoneActionLocked()
 	}
 	total := len(e.candidates)
 	abs := e.pageIndex*e.pageSize + e.cursorInPage + 1
@@ -699,19 +856,26 @@ func (e *engineImpl) CursorDown() Action {
 	}
 	e.pageIndex = abs / e.pageSize
 	e.cursorInPage = abs % e.pageSize
-	return e.makeUpdateAction()
+	return e.makeUpdateActionLocked()
 }
 
 func (e *engineImpl) DeleteSelectedUserWord(index int) Action {
+	e.stateMu.Lock()
+	act := e.deleteSelectedUserWordLocked(index)
+	e.stateMu.Unlock()
+	return act
+}
+
+func (e *engineImpl) deleteSelectedUserWordLocked(index int) Action {
 	if !e.isComposing() || len(e.candidates) == 0 {
-		return e.makeNoneAction()
+		return e.makeNoneActionLocked()
 	}
 	absIdx := e.pageIndex*e.pageSize + e.cursorInPage
 	if index >= 0 {
 		absIdx = e.pageIndex*e.pageSize + index
 	}
 	if absIdx < 0 || absIdx >= len(e.candidates) {
-		return e.makeUpdateAction()
+		return e.makeUpdateActionLocked()
 	}
 	cand := e.candidates[absIdx]
 	if e.deps.User != nil {
@@ -728,7 +892,7 @@ func (e *engineImpl) DeleteSelectedUserWord(index int) Action {
 		}
 		e.deletedLocal[cand.SyllableKey+"\x00"+cand.Text] = true
 	}
-	e.redecode()
+	e.redecodeLocked()
 	if len(e.candidates) == 0 {
 		e.pageIndex = 0
 		e.cursorInPage = 0
@@ -745,95 +909,135 @@ func (e *engineImpl) DeleteSelectedUserWord(index int) Action {
 			e.cursorInPage = curPageCount - 1
 		}
 	}
-	act := e.makeUpdateAction()
+	act := e.makeUpdateActionLocked()
 	act.StatusMessage = "已删除词条: " + cand.Text
 	return act
 }
 
 func (e *engineImpl) CommitRaw() Action {
+	e.stateMu.Lock()
+	defer e.stateMu.Unlock()
 	if !e.isComposing() {
-		return e.makeNoneAction()
+		return e.makeNoneActionLocked()
 	}
 	raw := e.rawASCII
 	e.context.AppendCommitted(raw)
 	e.resetAutoPhrase()
-	e.clearPreedit()
-	return e.makeCommitAction(raw)
+	e.clearPreeditLocked()
+	return e.makeCommitActionLocked(raw)
 }
 
 func (e *engineImpl) Reset() Action {
+	e.stateMu.Lock()
+	defer e.stateMu.Unlock()
 	wasComposing := e.isComposing()
-	e.clearPreedit()
+	e.clearPreeditLocked()
 	e.context.Clear()
 	e.resetAutoPhrase()
 	e.shiftPressedAlone = false
 	if wasComposing {
-		return e.makeUpdateAction()
+		return e.makeUpdateActionLocked()
 	}
-	return e.makeNoneAction()
+	return e.makeNoneActionLocked()
 }
 
 func (e *engineImpl) FocusIn(_ string) {
-	e.clearPreedit()
+	e.stateMu.Lock()
+	defer e.stateMu.Unlock()
+	e.clearPreeditLocked()
 	e.context.Clear()
 	e.resetAutoPhrase()
 	e.shiftPressedAlone = false
 }
 
 func (e *engineImpl) FocusOut(_ string) {
-	e.clearPreedit()
+	e.stateMu.Lock()
+	defer e.stateMu.Unlock()
+	e.clearPreeditLocked()
 	e.context.Clear()
 	e.resetAutoPhrase()
 	e.shiftPressedAlone = false
 }
 
 func (e *engineImpl) SetSurroundingText(text string, cursorPos int, anchorPos int) {
+	e.stateMu.Lock()
 	e.context.SetSurroundingText(text, cursorPos, anchorPos)
+	e.stateMu.Unlock()
 }
 
 func (e *engineImpl) SetMode(mode InputMode) Action {
+	e.stateMu.Lock()
+	act := e.setModeLocked(mode)
+	e.stateMu.Unlock()
+	return act
+}
+
+func (e *engineImpl) setModeLocked(mode InputMode) Action {
 	if e.mode == mode {
-		return e.makeModeChangedAction()
+		return e.makeModeChangedActionLocked()
 	}
+	e.composeGen++
+	e.cancelPauseLocked()
 	var commitText string
 	if mode == ModeEnglish && e.isComposing() {
 		if e.cfg.Keymap.SendTextWhenSwitchEng {
 			commitText = e.rawASCII
 			e.context.AppendCommitted(commitText)
 		}
-		e.clearPreedit()
+		e.clearPreeditLocked()
 		e.resetAutoPhrase()
 	}
 	e.mode = mode
 	if commitText != "" {
-		return e.makeCommitAction(commitText)
+		return e.makeCommitActionLocked(commitText)
 	}
-	return e.makeModeChangedAction()
+	return e.makeModeChangedActionLocked()
 }
 
 func (e *engineImpl) ToggleMode() Action {
+	e.stateMu.Lock()
+	act := e.toggleModeLocked()
+	e.stateMu.Unlock()
+	return act
+}
+
+func (e *engineImpl) toggleModeLocked() Action {
 	if e.mode == ModeChinese {
-		return e.SetMode(ModeEnglish)
+		return e.setModeLocked(ModeEnglish)
 	}
-	return e.SetMode(ModeChinese)
+	return e.setModeLocked(ModeChinese)
 }
 
 func (e *engineImpl) TogglePunc() Action {
+	e.stateMu.Lock()
+	act := e.togglePuncLocked()
+	e.stateMu.Unlock()
+	return act
+}
+
+func (e *engineImpl) togglePuncLocked() Action {
 	if e.punc == PuncChinese {
 		e.punc = PuncEnglish
 	} else {
 		e.punc = PuncChinese
 	}
-	return e.makeModeChangedAction()
+	return e.makeModeChangedActionLocked()
 }
 
 func (e *engineImpl) ToggleWidth() Action {
+	e.stateMu.Lock()
+	act := e.toggleWidthLocked()
+	e.stateMu.Unlock()
+	return act
+}
+
+func (e *engineImpl) toggleWidthLocked() Action {
 	if e.width == WidthHalf {
 		e.width = WidthFull
 	} else {
 		e.width = WidthHalf
 	}
-	return e.makeModeChangedAction()
+	return e.makeModeChangedActionLocked()
 }
 
 func (e *engineImpl) SetScheme(schemeName string) error {
@@ -845,14 +1049,26 @@ func (e *engineImpl) SetScheme(schemeName string) error {
 	if err != nil {
 		return err
 	}
+	e.stateMu.Lock()
+	defer e.stateMu.Unlock()
+	e.composeGen++
+	e.cancelPauseLocked()
 	e.cfg.Scheme = s
 	e.schemeTable = tbl
 	if e.isComposing() {
 		e.pageIndex = 0
 		e.cursorInPage = 0
-		e.redecode()
+		e.redecodeLocked()
 	}
 	return nil
+}
+
+func rerankerBackendChanged(a, b config.RerankerConfig) bool {
+	return a.Enabled != b.Enabled ||
+		normalizeRerankerMode(a.Mode) != normalizeRerankerMode(b.Mode) ||
+		a.ModelPath != b.ModelPath ||
+		a.UDSSocket != b.UDSSocket ||
+		a.HTTPEndpoint != b.HTTPEndpoint
 }
 
 func (e *engineImpl) ReloadConfig(cfg config.Config) error {
@@ -865,21 +1081,159 @@ func (e *engineImpl) ReloadConfig(cfg config.Config) error {
 	if err != nil {
 		return err
 	}
-	e.cfg = cfg
-	e.schemeTable = tbl
-	e.context.Reconfigure(cfg.Context)
-	e.decoder.Reconfigure(cfg.Decoder)
-	e.applyConfigDefaultsAndBindings()
-	if e.isComposing() {
-		e.pageIndex = 0
-		e.cursorInPage = 0
-		e.redecode()
+
+	e.reloadMu.Lock()
+	defer e.reloadMu.Unlock()
+
+	e.stateMu.Lock()
+	if e.closed {
+		e.stateMu.Unlock()
+		return errors.New("core: engine closed")
+	}
+	hasInjected := e.injectedReranker != nil
+	prevRerankerCfg := e.cfg.Reranker
+	e.stateMu.Unlock()
+
+	if !hasInjected && cfg.Reranker.Enabled {
+		if err := validateRerankerConfig(cfg.Reranker); err != nil {
+			return err
+		}
+	}
+
+	if hasInjected || !rerankerBackendChanged(prevRerankerCfg, cfg.Reranker) {
+		e.stateMu.Lock()
+		if e.closed {
+			e.stateMu.Unlock()
+			return errors.New("core: engine closed")
+		}
+		e.composeGen++
+		e.cancelPauseLocked()
+		if e.fuseWrapper != nil {
+			e.fuseWrapper.Reconfigure(fuseConfigFromRerankerConfig(cfg.Reranker, !hasInjected))
+		}
+		e.applyReloadedConfigLocked(cfg, tbl)
+		e.stateMu.Unlock()
+		return nil
+	}
+
+	mustCloseFirst := prevRerankerCfg.Enabled &&
+		normalizeRerankerMode(prevRerankerCfg.Mode) == config.RerankerModeCABI &&
+		cfg.Reranker.Enabled &&
+		normalizeRerankerMode(cfg.Reranker.Mode) == config.RerankerModeCABI
+
+	if mustCloseFirst {
+		e.stateMu.Lock()
+		if e.closed {
+			e.stateMu.Unlock()
+			return errors.New("core: engine closed")
+		}
+		e.composeGen++
+		e.cancelPauseLocked()
+		oldCloser := e.detachOwnedRerankerLocked()
+		e.cfg.Reranker.Enabled = false
+		e.cfg.Reranker.Mode = config.RerankerModeNoop
+		e.cfg.Reranker.ModelPath = ""
+		e.stateMu.Unlock()
+
+		if oldCloser != nil {
+			_ = oldCloser.Close()
+		}
+
+		rr, owns, err := buildReranker(cfg.Reranker)
+		if err != nil {
+			return err
+		}
+
+		e.stateMu.Lock()
+		if e.closed {
+			e.stateMu.Unlock()
+			if owns {
+				if c, ok := rr.(io.Closer); ok {
+					_ = c.Close()
+				}
+			}
+			return errors.New("core: engine closed")
+		}
+		e.installOwnedRerankerLocked(rr, owns)
+		e.composeGen++
+		e.applyReloadedConfigLocked(cfg, tbl)
+		e.stateMu.Unlock()
+		return nil
+	}
+
+	// Build the new reranker before tearing down the existing one so failed builds
+	// leave the working reranker and config completely intact.
+	rr, owns, err := buildReranker(cfg.Reranker)
+	if err != nil {
+		return err
+	}
+
+	e.stateMu.Lock()
+	if e.closed {
+		e.stateMu.Unlock()
+		if owns {
+			if c, ok := rr.(io.Closer); ok {
+				_ = c.Close()
+			}
+		}
+		return errors.New("core: engine closed")
+	}
+	e.composeGen++
+	e.cancelPauseLocked()
+	oldCloser := e.detachOwnedRerankerLocked()
+	e.installOwnedRerankerLocked(rr, owns)
+	e.applyReloadedConfigLocked(cfg, tbl)
+	e.stateMu.Unlock()
+
+	if oldCloser != nil {
+		_ = oldCloser.Close()
 	}
 	return nil
 }
 
+func (e *engineImpl) detachOwnedRerankerLocked() io.Closer {
+	var oldCloser io.Closer
+	if e.ownsFuseWrapper && e.fuseWrapper != nil {
+		oldCloser = e.fuseWrapper
+	} else if c, ok := e.ownedReranker.(io.Closer); ok {
+		oldCloser = c
+	}
+	e.ownedReranker = nil
+	e.fuseWrapper = nil
+	e.ownsFuseWrapper = false
+	e.activeReranker = reranker.NoopReranker{}
+	return oldCloser
+}
+
+func (e *engineImpl) installOwnedRerankerLocked(rr reranker.Reranker, owns bool) {
+	if owns {
+		fr := rr.(*reranker.FuseReranker)
+		e.ownedReranker = fr
+		e.fuseWrapper = fr
+		e.ownsFuseWrapper = true
+		e.activeReranker = fr
+	} else {
+		e.activeReranker = rr
+	}
+}
+
+func (e *engineImpl) applyReloadedConfigLocked(cfg config.Config, tbl *shuangpin.SchemeTable) {
+	e.cfg = cfg
+	e.schemeTable = tbl
+	e.context.Reconfigure(cfg.Context)
+	e.decoder.Reconfigure(cfg.Decoder)
+	e.applyConfigDefaultsAndBindingsLocked()
+	if e.isComposing() {
+		e.pageIndex = 0
+		e.cursorInPage = 0
+		e.redecodeLocked()
+	}
+}
+
 func (e *engineImpl) ContextSnapshot() ContextSnapshot {
+	e.stateMu.Lock()
 	snap := e.context.Snapshot()
+	e.stateMu.Unlock()
 	return ContextSnapshot{
 		SurroundingText:  snap.SurroundingText,
 		CursorRuneOffset: snap.CursorRuneOffset,
@@ -891,7 +1245,8 @@ func (e *engineImpl) ContextSnapshot() ContextSnapshot {
 }
 
 func (e *engineImpl) State() EngineState {
-	return EngineState{
+	e.stateMu.Lock()
+	st := EngineState{
 		Mode:       e.mode,
 		Width:      e.width,
 		Punc:       e.punc,
@@ -900,25 +1255,58 @@ func (e *engineImpl) State() EngineState {
 		PageIndex:  e.pageIndex,
 		PageSize:   e.pageSize,
 	}
+	e.stateMu.Unlock()
+	return st
 }
 
 func (e *engineImpl) Close() error {
-	if e.deps.User != nil {
-		_ = e.deps.User.Flush()
+	e.reloadMu.Lock()
+	defer e.reloadMu.Unlock()
+
+	e.stateMu.Lock()
+	if e.closed {
+		e.stateMu.Unlock()
+		return nil
 	}
-	return nil
+	e.composeGen++
+	e.closed = true
+	e.hasPauseScheduled = false
+	if e.pauseScheduler != nil {
+		e.pauseScheduler.Close()
+	}
+	toClose := e.detachOwnedRerankerLocked()
+	user := e.deps.User
+	e.stateMu.Unlock()
+
+	var closeErr error
+	if toClose != nil {
+		closeErr = toClose.Close()
+	}
+	if user != nil {
+		_ = user.Flush()
+	}
+	return closeErr
 }
 
 func (e *engineImpl) isComposing() bool {
 	return len(e.rawASCII) > 0
 }
 
-func (e *engineImpl) clearPreedit() {
+func (e *engineImpl) cancelPauseLocked() {
+	if e.hasPauseScheduled && e.pauseScheduler != nil {
+		e.pauseScheduler.Cancel()
+		e.hasPauseScheduled = false
+	}
+}
+
+func (e *engineImpl) clearPreeditLocked() {
+	e.composeGen++
+	e.cancelPauseLocked()
 	e.rawASCII = ""
 	e.display = ""
 	e.segments = e.segments[:0]
-	e.candidates = e.candidates[:0]
-	e.candMeta = e.candMeta[:0]
+	e.candidates = e.candBufs[e.activeBuf][:0]
+	e.candMeta = e.metaBufs[e.activeBuf][:0]
 	e.pageIndex = 0
 	e.cursorInPage = 0
 }
@@ -968,11 +1356,22 @@ func (e *engineImpl) recordCommit(cand Candidate) {
 	e.context.AppendCommitted(cand.Text)
 }
 
-func (e *engineImpl) redecode() {
+func (e *engineImpl) rerankerActiveLocked() bool {
+	return e.cfg.Reranker.Enabled && e.activeReranker != nil && e.activeReranker.Name() != "noop"
+}
+
+func (e *engineImpl) isPauseModeLocked() bool {
+	return normalizeTriggerMode(e.cfg.Reranker.TriggerMode) == config.TriggerPause
+}
+
+func (e *engineImpl) redecodeLocked() {
 	if e.rawASCII == "" {
-		e.clearPreedit()
+		e.clearPreeditLocked()
 		return
 	}
+	e.composeGen++
+	e.cancelPauseLocked()
+
 	ctxPrefix := e.context.EffectivePrefix()
 	var dictSrc decoder.DictSource
 	if e.dictBridge != nil {
@@ -999,8 +1398,10 @@ func (e *engineImpl) redecode() {
 		})
 	}
 	dc, hasDC := e.deps.User.(deleteChecker)
-	e.candidates = e.candidates[:0]
-	e.candMeta = e.candMeta[:0]
+
+	e.activeBuf = 1 - e.activeBuf
+	cands := e.candBufs[e.activeBuf][:0]
+	meta := e.metaBufs[e.activeBuf][:0]
 	for i := range res.Candidates {
 		c := res.Candidates[i]
 		if hasDC && dc.IsDeleted(c.Text, c.SyllableKey) {
@@ -1009,7 +1410,7 @@ func (e *engineImpl) redecode() {
 		if len(e.deletedLocal) > 0 && e.deletedLocal[c.SyllableKey+"\x00"+c.Text] {
 			continue
 		}
-		e.candidates = append(e.candidates, Candidate{
+		cands = append(cands, Candidate{
 			Text:        c.Text,
 			SyllableKey: c.SyllableKey,
 			WordID:      c.WordID,
@@ -1027,16 +1428,29 @@ func (e *engineImpl) redecode() {
 				TotalScore:      c.Breakdown.TotalScore,
 			},
 		})
-		e.candMeta = append(e.candMeta, res.Meta[i])
+		meta = append(meta, res.Meta[i])
 	}
+	e.candBufs[e.activeBuf] = cands
+	e.metaBufs[e.activeBuf] = meta
+	e.candidates = cands
+	e.candMeta = meta
 
 	// Optional Reranker + score fusion (skipped with 0 allocs when disabled or noop).
-	if e.cfg.Reranker.Enabled && e.deps.Reranker != nil && e.deps.Reranker.Name() != "noop" && len(e.candidates) > 0 {
-		e.applyReranker(ctxPrefix)
+	if e.rerankerActiveLocked() && len(e.candidates) > 0 {
+		if e.isPauseModeLocked() {
+			delayMs := e.cfg.Reranker.PauseDelayMs
+			if delayMs <= 0 {
+				delayMs = 80
+			}
+			e.hasPauseScheduled = true
+			e.pauseScheduler.Schedule(e.composeGen, time.Duration(delayMs)*time.Millisecond, e.runPauseRerank)
+		} else {
+			e.applyRerankerSyncLocked(ctxPrefix)
+		}
 	}
 }
 
-func (e *engineImpl) applyReranker(ctxPrefix string) {
+func (e *engineImpl) applyRerankerSyncLocked(ctxPrefix string) {
 	topK := e.cfg.Reranker.TopK
 	if topK <= 0 || topK > len(e.candidates) {
 		topK = len(e.candidates)
@@ -1065,13 +1479,14 @@ func (e *engineImpl) applyReranker(ctxPrefix string) {
 		TopK:          topK,
 	}
 
-	ctx := stdctx.Background()
-	var cancel stdctx.CancelFunc
-	if e.cfg.Reranker.TimeoutMs > 0 {
-		ctx, cancel = stdctx.WithTimeout(ctx, time.Duration(e.cfg.Reranker.TimeoutMs)*time.Millisecond)
-		defer cancel()
+	timeoutMs := e.cfg.Reranker.TimeoutMs
+	if timeoutMs <= 0 {
+		timeoutMs = 10
 	}
-	scores, err := e.deps.Reranker.Rerank(ctx, req, e.rerankScores[:0])
+	ctx, cancel := stdctx.WithTimeout(stdctx.Background(), time.Duration(timeoutMs)*time.Millisecond)
+	defer cancel()
+
+	scores, err := e.activeReranker.Rerank(ctx, req, e.rerankScores[:0])
 	if err != nil {
 		return
 	}
@@ -1081,54 +1496,196 @@ func (e *engineImpl) applyReranker(ctxPrefix string) {
 		BaseWeight:   e.cfg.Reranker.BaseWeight,
 		RerankWeight: e.cfg.Reranker.RerankWeight,
 	}
-	fused := reranker.FuseScores(e.rerankCands, scores, weights, e.fusedScores[:0])
-	e.fusedScores = fused
+	e.fusedScores, e.candRank = applyRerankFusion(
+		e.candidates,
+		e.candMeta,
+		e.rerankCands,
+		scores,
+		weights,
+		topK,
+		e.fusedScores[:0],
+		e.candRank[:0],
+	)
+}
 
-	// Map raw rerank scores for Breakdown.RerankScore visibility.
-	for i := 0; i < topK && i < len(fused); i++ {
-		var rawRerank float64
-		for _, s := range scores {
-			if s.Index == i {
-				rawRerank = s.Score
-				break
-			}
+func (e *engineImpl) runPauseRerank(gen uint64) {
+	e.stateMu.Lock()
+	if e.closed || !e.isComposing() || gen != e.composeGen || !e.rerankerActiveLocked() || !e.isPauseModeLocked() || len(e.candidates) == 0 {
+		e.stateMu.Unlock()
+		return
+	}
+	e.hasPauseScheduled = false
+
+	rr := e.activeReranker
+	ctxPrefix := e.context.EffectivePrefix()
+	rawASCII := e.rawASCII
+	topK := e.cfg.Reranker.TopK
+	if topK <= 0 || topK > len(e.candidates) {
+		topK = len(e.candidates)
+	}
+	topSyll := e.candidates[0].SyllableKey
+	reqCands := make([]reranker.RerankCandidate, topK)
+	for i := 0; i < topK; i++ {
+		c := e.candidates[i]
+		reqCands[i] = reranker.RerankCandidate{
+			Index:       i,
+			Text:        c.Text,
+			SyllableKey: c.SyllableKey,
+			BaseScore:   c.Score,
+			LMScore:     c.Breakdown.LMScore,
+			UserScore:   c.Breakdown.UserFreqScore,
 		}
-		e.candidates[i].Breakdown.RerankScore = weights.RerankWeight * rawRerank
-		e.candidates[i].Breakdown.TotalScore = fused[i].Score
-		e.candidates[i].Score = fused[i].Score
+	}
+	timeoutMs := e.cfg.Reranker.TimeoutMs
+	if timeoutMs <= 0 {
+		timeoutMs = 10
+	}
+	e.stateMu.Unlock()
+
+	ctx, cancel := stdctx.WithTimeout(stdctx.Background(), time.Duration(timeoutMs)*time.Millisecond)
+	defer cancel()
+
+	req := reranker.RerankRequest{
+		ContextPrefix: ctxPrefix,
+		RawInput:      rawASCII,
+		SyllableKey:   topSyll,
+		Candidates:    reqCands,
+		TopK:          topK,
+	}
+	scores, err := rr.Rerank(ctx, req, nil)
+	if err != nil {
+		return
 	}
 
-	// Stably sort the topK reranked slice (and keep remaining candMeta aligned).
-	if topK > 1 {
-		e.candRank = e.candRank[:0]
-		for i := 0; i < topK; i++ {
-			e.candRank = append(e.candRank, i)
+	e.stateMu.Lock()
+	if e.closed || !e.isComposing() || gen != e.composeGen || e.rawASCII != rawASCII || !e.rerankerActiveLocked() || !e.isPauseModeLocked() || len(e.candidates) < topK {
+		e.stateMu.Unlock()
+		return
+	}
+
+	nextBuf := 1 - e.activeBuf
+	n := len(e.candidates)
+	if cap(e.candBufs[nextBuf]) < n {
+		e.candBufs[nextBuf] = make([]Candidate, n)
+	} else {
+		e.candBufs[nextBuf] = e.candBufs[nextBuf][:n]
+	}
+	if cap(e.metaBufs[nextBuf]) < len(e.candMeta) {
+		e.metaBufs[nextBuf] = make([]decoder.CandidateMeta, len(e.candMeta))
+	} else {
+		e.metaBufs[nextBuf] = e.metaBufs[nextBuf][:len(e.candMeta)]
+	}
+	dstCands := e.candBufs[nextBuf]
+	dstMeta := e.metaBufs[nextBuf]
+	copy(dstCands, e.candidates)
+	copy(dstMeta, e.candMeta)
+
+	weights := reranker.FusionWeights{
+		BaseWeight:   e.cfg.Reranker.BaseWeight,
+		RerankWeight: e.cfg.Reranker.RerankWeight,
+	}
+	e.fusedScores, e.candRank = applyRerankFusion(
+		dstCands,
+		dstMeta,
+		reqCands,
+		scores,
+		weights,
+		topK,
+		e.fusedScores[:0],
+		e.candRank[:0],
+	)
+
+	e.activeBuf = nextBuf
+	e.candidates = dstCands
+	e.candMeta = dstMeta
+
+	cb := e.onAsyncUpdate
+	var act Action
+	if cb != nil {
+		act = e.makeUpdateActionLocked()
+		act.Candidates = slices.Clone(e.candidates)
+		act.Preedit.Segments = slices.Clone(e.segments)
+	}
+	e.stateMu.Unlock()
+
+	if cb != nil {
+		cb(act)
+	}
+}
+
+func applyRerankFusion(
+	cands []Candidate,
+	meta []decoder.CandidateMeta,
+	reqCands []reranker.RerankCandidate,
+	scores []reranker.RerankScore,
+	weights reranker.FusionWeights,
+	topK int,
+	fusedBuf []reranker.RerankScore,
+	rankBuf []int,
+) ([]reranker.RerankScore, []int) {
+	for i := range scores {
+		if math.IsNaN(scores[i].Score) || math.IsInf(scores[i].Score, 0) {
+			return fusedBuf, rankBuf
 		}
-		slices.SortStableFunc(e.candRank, func(a, b int) int {
-			if e.candidates[a].Score > e.candidates[b].Score {
+	}
+
+	fused := reranker.FuseScores(reqCands, scores, weights, fusedBuf[:0])
+
+	for i := 0; i < topK && i < len(fused); i++ {
+		var rawRerank float64
+		if i < len(scores) && scores[i].Index == i {
+			rawRerank = scores[i].Score
+		} else {
+			for _, s := range scores {
+				if s.Index == i {
+					rawRerank = s.Score
+					break
+				}
+			}
+		}
+		cands[i].Breakdown.RerankScore = weights.RerankWeight * rawRerank
+		cands[i].Breakdown.TotalScore = fused[i].Score
+		cands[i].Score = fused[i].Score
+	}
+
+	if topK > 1 {
+		rankBuf = rankBuf[:0]
+		for i := 0; i < topK; i++ {
+			rankBuf = append(rankBuf, i)
+		}
+		slices.SortStableFunc(rankBuf, func(a, b int) int {
+			if cands[a].Score > cands[b].Score {
 				return -1
 			}
-			if e.candidates[a].Score < e.candidates[b].Score {
+			if cands[a].Score < cands[b].Score {
 				return 1
 			}
 			return 0
 		})
-		// Reorder topK via temporary copies in preallocated scratch? Only topK <= 32,
-		// use cycle permutation with negative sentinel on candRank or tiny stack copy.
 		var tmpC [64]Candidate
 		var tmpM [64]decoder.CandidateMeta
 		if topK <= len(tmpC) {
-			copy(tmpC[:topK], e.candidates[:topK])
-			copy(tmpM[:topK], e.candMeta[:topK])
+			copy(tmpC[:topK], cands[:topK])
+			copy(tmpM[:topK], meta[:topK])
 			for i := 0; i < topK; i++ {
-				e.candidates[i] = tmpC[e.candRank[i]]
-				e.candMeta[i] = tmpM[e.candRank[i]]
+				cands[i] = tmpC[rankBuf[i]]
+				meta[i] = tmpM[rankBuf[i]]
+			}
+		} else {
+			dynC := make([]Candidate, topK)
+			dynM := make([]decoder.CandidateMeta, topK)
+			copy(dynC, cands[:topK])
+			copy(dynM, meta[:topK])
+			for i := 0; i < topK; i++ {
+				cands[i] = dynC[rankBuf[i]]
+				meta[i] = dynM[rankBuf[i]]
 			}
 		}
 	}
+	return fused, rankBuf
 }
 
-func (e *engineImpl) currentPreedit() Preedit {
+func (e *engineImpl) currentPreeditLocked() Preedit {
 	return Preedit{
 		RawASCII:  e.rawASCII,
 		Display:   e.display,
@@ -1137,11 +1694,11 @@ func (e *engineImpl) currentPreedit() Preedit {
 	}
 }
 
-func (e *engineImpl) makeNoneAction() Action {
+func (e *engineImpl) makeNoneActionLocked() Action {
 	return Action{
 		Type:            ActionNone,
 		Handled:         false,
-		Preedit:         e.currentPreedit(),
+		Preedit:         e.currentPreeditLocked(),
 		Candidates:      e.candidates,
 		PageIndex:       e.pageIndex,
 		PageSize:        e.pageSize,
@@ -1150,32 +1707,33 @@ func (e *engineImpl) makeNoneAction() Action {
 		Mode:            e.mode,
 		Width:           e.width,
 		Punc:            e.punc,
+		ComposeGen:      e.composeGen,
 	}
 }
 
-func (e *engineImpl) makeForwardAction() Action {
-	act := e.makeNoneAction()
+func (e *engineImpl) makeForwardActionLocked() Action {
+	act := e.makeNoneActionLocked()
 	act.Type = ActionForward
 	return act
 }
 
-func (e *engineImpl) makeUpdateAction() Action {
-	act := e.makeNoneAction()
+func (e *engineImpl) makeUpdateActionLocked() Action {
+	act := e.makeNoneActionLocked()
 	act.Type = ActionUpdate
 	act.Handled = true
 	return act
 }
 
-func (e *engineImpl) makeCommitAction(text string) Action {
-	act := e.makeNoneAction()
+func (e *engineImpl) makeCommitActionLocked(text string) Action {
+	act := e.makeNoneActionLocked()
 	act.Type = ActionCommit
 	act.Handled = true
 	act.CommitText = text
 	return act
 }
 
-func (e *engineImpl) makeModeChangedAction() Action {
-	act := e.makeNoneAction()
+func (e *engineImpl) makeModeChangedActionLocked() Action {
+	act := e.makeNoneActionLocked()
 	act.Type = ActionModeChanged
 	act.Handled = true
 	return act

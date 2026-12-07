@@ -372,6 +372,50 @@ func TestDecoderAllocsSteadyState(t *testing.T) {
 	}
 }
 
+func TestDecoderNoCrossWordCompoundBigramFalseBoost(t *testing.T) {
+	s, ok := config.GetScheme("ms")
+	if !ok {
+		t.Fatal("missing ms scheme")
+	}
+	tbl, err := shuangpin.CompileScheme(s)
+	if err != nil {
+		t.Fatalf("CompileScheme(ms): %v", err)
+	}
+	dec := NewDecoder(config.DefaultConfig().Decoder)
+
+	dict := newMockDict()
+	dict.addWord([]string{"shu", "ru"}, "输入", 10, -6.5)
+	dict.addWord([]string{"ru"}, "入", 11, -7.2)
+	dict.addWord([]string{"ru", "xing"}, "入行", 12, -8.5)
+	dict.addWord([]string{"xing"}, "行", 13, -8.4)
+	dict.addWord([]string{"xing"}, "性", 14, -8.1)
+	dict.addWord([]string{"xing"}, "姓", 15, -9.7)
+	dict.addWord([]string{"fei"}, "飞", 20, -6.5)
+	dict.addWord([]string{"ji"}, "机", 21, -8.2)
+	dict.addWord([]string{"ji"}, "及", 22, -6.8)
+	dict.addWord([]string{"fei", "ji"}, "飞机", 23, -7.2)
+
+	// Context ends with complete 2-char word "输入": must NOT splice "入"+"行"="入行".
+	res := dec.Decode("x;", "比如人的姓名，我先输入", tbl, dict, nil)
+	if len(res.Candidates) < 3 {
+		t.Fatalf("expected >= 3 candidates for x;, got %+v", res.Candidates)
+	}
+	if res.Candidates[0].Text != "性" {
+		t.Fatalf("expected 性 above 行 without false 入行 compound boost; got top=%+v", res.Candidates[0])
+	}
+	for _, c := range res.Candidates {
+		if c.Text == "行" && c.Breakdown.BigramScore > -5.0 {
+			t.Fatalf("行 received false cross-word 入行 compound bigram boost: %+v", c.Breakdown)
+		}
+	}
+
+	// Single-char context "飞" + "ji" MUST still receive the 2-char compound boost for "飞机".
+	resSingle := dec.Decode("ji", "飞", tbl, dict, nil)
+	if len(resSingle.Candidates) == 0 || resSingle.Candidates[0].Text != "机" {
+		t.Fatalf("expected 机 top-1 after single-char context 飞, got %+v", resSingle.Candidates)
+	}
+}
+
 func BenchmarkDecodeSentence(b *testing.B) {
 	s, _ := config.GetScheme("ziranma")
 	tbl, _ := shuangpin.CompileScheme(s)

@@ -5,12 +5,19 @@
 *.so
 *.test
 
-# Generated dictionary binaries & downloaded external corpora
+# Generated dictionary binaries & downloaded external corpora/models
 /data/*.dict
 /data/rime-ice/
+/data/models/
+/models/roberta_c99/bench_roberta
+/models/gpt2_c99/bench_gpt2
+/examples/dummy_c99/bench_c99
+/frontend/fcitx5/build/
 
 # Runtime / userdb / logs
 *.wal
 *.snap
 *.log
 *.tmp
+__pycache__/
+*.pyc

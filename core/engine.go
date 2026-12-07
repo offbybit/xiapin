@@ -30,9 +30,22 @@ type UserDict interface {
 }
 
 type EngineDeps struct {
-	Dict     Dictionary
-	User     UserDict
-	Reranker reranker.Reranker // nil allowed; defaults to noop reranker
+	Dict          Dictionary
+	User          UserDict
+	Reranker      reranker.Reranker // nil allowed; defaults to noop reranker
+	OnAsyncUpdate func(Action)      // optional callback invoked when pause-mode async rerank completes
+}
+
+// AsyncUpdateNotifier is an optional interface implemented by engines supporting
+// asynchronous candidate rerank updates (e.g., pause trigger mode).
+type AsyncUpdateNotifier interface {
+	SetAsyncUpdateHandler(fn func(Action))
+}
+
+// ComposeGenProvider is an optional interface exposing a monotonic composition generation
+// counter used by frontends to discard stale asynchronous updates.
+type ComposeGenProvider interface {
+	ComposeGen() uint64
 }
 
 type Engine interface {
