@@ -197,7 +197,7 @@ static void* spp_create(FcitxInstance* instance) {
         instance,
         spp,
         "xiapin",
-        "虾拼双拼 (XiaPin)",
+        "虾拼 (XiaPin)",
         "shuangpin",
         spp_init_cb,
         spp_reset_cb,

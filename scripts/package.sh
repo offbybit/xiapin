@@ -114,7 +114,7 @@ if [[ "${MODE}" == "--ibus" || "${MODE}" == "--all" ]]; then
       <license>MIT</license>
       <author>XiaPin Contributors</author>
       <layout>us</layout>
-      <longname>虾拼双拼 (XiaPin)</longname>
+      <longname>虾拼 (XiaPin)</longname>
       <description>XiaPin (虾拼) Chinese Shuangpin Input Method</description>
       <rank>80</rank>
       <symbol>虾</symbol>
@@ -186,7 +186,7 @@ if command -v dpkg-deb >/dev/null 2>&1; then
       <license>MIT</license>
       <author>XiaPin Contributors</author>
       <layout>us</layout>
-      <longname>虾拼双拼 (XiaPin)</longname>
+      <longname>虾拼 (XiaPin)</longname>
       <description>XiaPin (虾拼) Chinese Shuangpin Input Method</description>
       <rank>80</rank>
       <symbol>虾</symbol>

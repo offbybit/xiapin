@@ -860,7 +860,7 @@ func buildSchemeMenuProp(activeScheme string) IBusProperty {
 		IBusPropTypeMenu,
 		"虾拼方案: "+activeLabel,
 		"",
-		"选择虾拼双拼方案",
+		"选择双拼方案",
 		true,
 		true,
 		IBusPropStateUnchecked,

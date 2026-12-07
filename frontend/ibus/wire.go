@@ -337,7 +337,7 @@ func NewShuangpinComponent(execCmd string) IBusComponent {
 		TypeName:    "IBusEngineDesc",
 		Attrs:       map[string]dbus.Variant{},
 		Name:        "xiapin",
-		LongName:    "虾拼双拼 (XiaPin)",
+		LongName:    "虾拼 (XiaPin)",
 		Description: "XiaPin (虾拼) - Pure-Go Chinese Shuangpin Input Method with Local AI",
 		Language:    "zh",
 		License:     "MIT",

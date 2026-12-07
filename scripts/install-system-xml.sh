@@ -40,7 +40,7 @@ XML_CONTENT=$(cat <<EOF
 			<license>MIT</license>
 			<author>XiaPin</author>
 			<layout>us</layout>
-			<longname>虾拼双拼 (XiaPin)</longname>
+			<longname>虾拼 (XiaPin)</longname>
 			<description>XiaPin (虾拼) - Pure-Go Chinese Shuangpin Input Method with Local AI</description>
 			<rank>99</rank>
 			<symbol>虾</symbol>
