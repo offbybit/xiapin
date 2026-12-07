@@ -134,8 +134,8 @@ fcitx5 -r
     "trigger_mode": "per_key",
     "timeout_ms": 25,
     "top_k": 16,
-    "base_weight": 1.0,
-    "rerank_weight": 1.5,
+    "base_weight": 0.35,
+    "rerank_weight": 2.2,
     "model_path": "~/.local/share/shuangpin/gpt2_distil_zh_q8.bin",
     "max_failures": 3,
     "cooldown_ms": 2000

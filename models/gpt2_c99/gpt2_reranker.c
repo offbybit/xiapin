@@ -1363,10 +1363,10 @@ int ime_rerank(const char* prefix_utf8,
             if (bidx >= 0) {
                 const float* hb = g_st.branch_h + (size_t)bidx * H;
                 float lp1 = token_logit(&g_st, hb, t1) - branch_lse1[bidx];
-                raw_scores[i] = 0.5f * (lp0 + lp1);
+                raw_scores[i] = lp0 + lp1;
             } else {
                 /* Tail candidate outside top-6 branches: fallback to step-0 log prob */
-                raw_scores[i] = lp0 - 2.0f;
+                raw_scores[i] = lp0 - 4.0f;
             }
             scored_mask[i] = 1;
         }
@@ -1383,11 +1383,12 @@ int ime_rerank(const char* prefix_utf8,
     }
     if (cnt > 1) {
         float mean = sum / (float)cnt;
+        float clamp_lim = (primary_len > 1u) ? 14.0f : 8.0f;
         for (int i = 0; i < eval_n; i++) {
             if (scored_mask[i]) {
                 float delta = raw_scores[i] - mean;
-                if (delta > 8.0f) delta = 8.0f;
-                if (delta < -8.0f) delta = -8.0f;
+                if (delta > clamp_lim) delta = clamp_lim;
+                if (delta < -clamp_lim) delta = -clamp_lim;
                 out_scores[i] = delta;
             }
         }
