@@ -58,6 +58,7 @@ static void clear_ui(FcitxXiaPin* spp) {
     FcitxMessagesSetMessageCount(FcitxInputStateGetPreedit(input), 0);
     FcitxMessagesSetMessageCount(FcitxInputStateGetAuxUp(input), 0);
     FcitxCandidateWordReset(FcitxInputStateGetCandidateList(input));
+    FcitxUICloseInputWindow(spp->owner);
     spp->ui_visible = 0;
 }
 
@@ -176,6 +177,8 @@ static INPUT_RETURN_VALUE spp_get_cand_word(void* arg, FcitxCandidateWord* candW
 static boolean spp_init_cb(void* arg) {
     FcitxXiaPin* spp = (FcitxXiaPin*)arg;
     FcitxInstanceSetContext(spp->owner, CONTEXT_IM_KEYBOARD_LAYOUT, "us");
+    FcitxInputState* input = FcitxInstanceGetInputState(spp->owner);
+    FcitxInputStateSetIsDoInputOnly(input, true);
     spp_engine_focus_in(spp->handle, "fcitx4");
     return true;
 }
@@ -188,6 +191,8 @@ static void spp_reset_cb(void* arg) {
 
 static INPUT_RETURN_VALUE spp_do_input_cb(void* arg, FcitxKeySym sym, unsigned int state) {
     FcitxXiaPin* spp = (FcitxXiaPin*)arg;
+    FcitxInputState* input = FcitxInstanceGetInputState(spp->owner);
+    FcitxInputStateSetIsDoInputOnly(input, true);
     sync_surrounding_text(spp);
     uint32_t mods = translate_fcitx4_mods(state);
     int act = spp_engine_process_key(spp->handle, (uint32_t)sym, 0, mods);
