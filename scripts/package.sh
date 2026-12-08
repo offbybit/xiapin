@@ -56,6 +56,7 @@ install -m 0644 "${REPO_ROOT}/config/config.example.json" "${TAR_ROOT}/config/co
 install -m 0644 "${REPO_ROOT}/README.md"                 "${TAR_ROOT}/README.md"
 install -m 0644 "${REPO_ROOT}/LICENSE"                   "${TAR_ROOT}/LICENSE"
 install -m 0644 "${REPO_ROOT}/CHANGELOG.md"              "${TAR_ROOT}/CHANGELOG.md"
+install -m 0644 "${REPO_ROOT}/docs/development.md"       "${TAR_ROOT}/docs/development.md"
 install -m 0644 "${REPO_ROOT}/docs/ai_integration.md"    "${TAR_ROOT}/docs/ai_integration.md"
 
 if [[ "${HAS_FCITX4}" == "1" ]]; then
