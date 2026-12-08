@@ -629,10 +629,12 @@ int ime_rerank(const char* prefix_utf8,
     int eval_n = num_candidates < MAX_EVAL_CANDS ? num_candidates : MAX_EVAL_CANDS;
     uint32_t cand_ids[MAX_EVAL_CANDS][MAX_CAND_CHARS];
     uint8_t cand_lens[MAX_EVAL_CANDS];
+    uint8_t cand_has_unk[MAX_EVAL_CANDS];
+    memset(cand_has_unk, 0, (size_t)eval_n);
 
     /* Tokenize candidates and find up to MAX_LEN_GROUPS distinct lengths to score. */
-    uint8_t group_lens[MAX_LEN_GROUPS];
-    int group_counts[MAX_LEN_GROUPS];
+    uint8_t group_lens[MAX_LEN_GROUPS] = {0};
+    int group_counts[MAX_LEN_GROUPS] = {0};
     int num_groups = 0;
 
     for (int i = 0; i < eval_n; i++) {
@@ -645,8 +647,12 @@ int ime_rerank(const char* prefix_utf8,
                 if (cp == 0) {
                     break;
                 }
+                uint32_t tid = lookup_char_id(&g_st, cp);
+                if (tid == g_st.unk_id) {
+                    cand_has_unk[i] = 1;
+                }
                 if (len < MAX_CAND_CHARS) {
-                    cand_ids[i][len] = lookup_char_id(&g_st, cp);
+                    cand_ids[i][len] = tid;
                 }
                 len++;
             }
@@ -687,7 +693,7 @@ int ime_rerank(const char* prefix_utf8,
         const uint32_t V = g_st.vocab_size;
         const uint32_t H = g_st.hidden_size;
         for (int i = 0; i < eval_n; i++) {
-            if (cand_lens[i] != mlen) {
+            if (cand_lens[i] != mlen || cand_has_unk[i]) {
                 continue;
             }
             float sum_logit = 0.0f;
@@ -705,8 +711,7 @@ int ime_rerank(const char* prefix_utf8,
         }
     }
 
-    /* Zero-center within each scored group so neural reranking stays scale-neutral
-       against base dict/userdb scores while strongly separating good vs bad homophones. */
+    /* Zero-center within each in-vocab scored group; keep OOV candidates below in-vocab. */
     for (int g = 0; g < num_groups; g++) {
         uint8_t mlen = group_lens[g];
         float sum = 0.0f;
@@ -717,16 +722,30 @@ int ime_rerank(const char* prefix_utf8,
                 cnt++;
             }
         }
-        if (cnt <= 1) {
-            continue;
+        float min_delta = 0.0f;
+        if (cnt > 1) {
+            float mean = sum / (float)cnt;
+            int first_delta = 1;
+            for (int i = 0; i < eval_n; i++) {
+                if (scored_mask[i] && cand_lens[i] == mlen) {
+                    float delta = raw_scores[i] - mean;
+                    if (delta > 6.0f) delta = 6.0f;
+                    if (delta < -6.0f) delta = -6.0f;
+                    out_scores[i] = delta;
+                    if (first_delta || delta < min_delta) {
+                        min_delta = delta;
+                        first_delta = 0;
+                    }
+                }
+            }
         }
-        float mean = sum / (float)cnt;
-        for (int i = 0; i < eval_n; i++) {
-            if (scored_mask[i] && cand_lens[i] == mlen) {
-                float delta = raw_scores[i] - mean;
-                if (delta > 6.0f) delta = 6.0f;
-                if (delta < -6.0f) delta = -6.0f;
-                out_scores[i] = delta;
+        if (cnt >= 1) {
+            float oov_delta = (min_delta < 0.0f ? min_delta : 0.0f) - 1.0f;
+            if (oov_delta < -6.0f) oov_delta = -6.0f;
+            for (int i = 0; i < eval_n; i++) {
+                if (cand_lens[i] == mlen && cand_has_unk[i]) {
+                    out_scores[i] = oov_delta;
+                }
             }
         }
     }

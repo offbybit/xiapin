@@ -1636,6 +1636,8 @@ int ime_rerank(const char* prefix_utf8,
     int eval_n = num_candidates < MAX_EVAL_CANDS ? num_candidates : MAX_EVAL_CANDS;
     uint32_t cand_ids[MAX_EVAL_CANDS][MAX_CAND_CHARS];
     uint8_t cand_lens[MAX_EVAL_CANDS];
+    uint8_t cand_has_unk[MAX_EVAL_CANDS];
+    memset(cand_has_unk, 0, (size_t)eval_n);
     uint8_t primary_len = 0;
 
     for (int i = 0; i < eval_n; i++) {
@@ -1646,8 +1648,12 @@ int ime_rerank(const char* prefix_utf8,
             while (*cp_ptr != '\0') {
                 uint32_t cp = next_utf8_cp(&cp_ptr);
                 if (cp == 0) break;
+                uint32_t tid = lookup_char_id(&g_st, cp);
+                if (tid == g_st.unk_id) {
+                    cand_has_unk[i] = 1;
+                }
                 if (len < MAX_CAND_CHARS) {
-                    cand_ids[i][len] = lookup_char_id(&g_st, cp);
+                    cand_ids[i][len] = tid;
                 }
                 len++;
             }
@@ -1666,7 +1672,9 @@ int ime_rerank(const char* prefix_utf8,
         return IME_RERANK_OK;
     }
 
-    /* Step 1: exact logit for first char of every candidate in primary length group (0 forward passes!) */
+    /* Step 1: exact logit for first char of every in-vocab candidate in primary length group.
+       OOV candidates (containing unk_id) are excluded because [UNK] aggregates all unseen
+       tokens in pretraining and would otherwise receive an artificially huge logit. */
     float raw_scores[MAX_EVAL_CANDS];
     uint8_t scored_mask[MAX_EVAL_CANDS];
     memset(scored_mask, 0, (size_t)eval_n);
@@ -1674,7 +1682,7 @@ int ime_rerank(const char* prefix_utf8,
     if (primary_len == 1u) {
         /* All 1-char candidates share the exact same normalizer lse0, which cancels in zero-centering! */
         for (int i = 0; i < eval_n; i++) {
-            if (cand_lens[i] != 1u) continue;
+            if (cand_lens[i] != 1u || cand_has_unk[i]) continue;
             raw_scores[i] = token_logit(&g_st, g_st.cached_last_h, cand_ids[i][0]);
             scored_mask[i] = 1;
         }
@@ -1684,7 +1692,7 @@ int ime_rerank(const char* prefix_utf8,
         uint32_t num_branches = 0;
         int has_tail_cand = 0;
         for (int i = 0; i < eval_n; i++) {
-            if (cand_lens[i] != primary_len) continue;
+            if (cand_lens[i] != primary_len || cand_has_unk[i]) continue;
             uint32_t t0 = cand_ids[i][0];
             int found = 0;
             for (uint32_t b = 0; b < num_branches; b++) {
@@ -1717,7 +1725,7 @@ int ime_rerank(const char* prefix_utf8,
 
         const uint32_t H = g_st.hidden_size;
         for (int i = 0; i < eval_n; i++) {
-            if (cand_lens[i] != primary_len) continue;
+            if (cand_lens[i] != primary_len || cand_has_unk[i]) continue;
             uint32_t t0 = cand_ids[i][0];
             uint32_t t1 = cand_ids[i][1];
             float lp0 = token_logit(&g_st, g_st.cached_last_h, t0) - lse0;
@@ -1738,7 +1746,7 @@ int ime_rerank(const char* prefix_utf8,
         }
     }
 
-    /* Zero-center within primary group */
+    /* Zero-center within in-vocab primary group; keep OOV candidates strictly below in-vocab. */
     float sum = 0.0f;
     int cnt = 0;
     for (int i = 0; i < eval_n; i++) {
@@ -1747,15 +1755,30 @@ int ime_rerank(const char* prefix_utf8,
             cnt++;
         }
     }
+    float clamp_lim = (primary_len > 1u) ? 14.0f : 8.0f;
+    float min_delta = 0.0f;
     if (cnt > 1) {
         float mean = sum / (float)cnt;
-        float clamp_lim = (primary_len > 1u) ? 14.0f : 8.0f;
+        int first_delta = 1;
         for (int i = 0; i < eval_n; i++) {
             if (scored_mask[i]) {
                 float delta = raw_scores[i] - mean;
                 if (delta > clamp_lim) delta = clamp_lim;
                 if (delta < -clamp_lim) delta = -clamp_lim;
                 out_scores[i] = delta;
+                if (first_delta || delta < min_delta) {
+                    min_delta = delta;
+                    first_delta = 0;
+                }
+            }
+        }
+    }
+    if (cnt >= 1) {
+        float oov_delta = (min_delta < 0.0f ? min_delta : 0.0f) - 1.0f;
+        if (oov_delta < -clamp_lim) oov_delta = -clamp_lim;
+        for (int i = 0; i < eval_n; i++) {
+            if (cand_lens[i] == primary_len && cand_has_unk[i]) {
+                out_scores[i] = oov_delta;
             }
         }
     }

@@ -47,6 +47,10 @@ func newMockEngineDict() *mockEngineDict {
 }
 
 func (m *mockEngineDict) add(sylls []string, text string, wid uint32, logP float32) {
+	m.addWithFlags(sylls, text, wid, logP, 0)
+}
+
+func (m *mockEngineDict) addWithFlags(sylls []string, text string, wid uint32, logP float32, flags uint8) {
 	var sk mockSyllKey
 	sk.n = uint8(len(sylls))
 	for i, s := range sylls {
@@ -58,7 +62,7 @@ func (m *mockEngineDict) add(sylls []string, text string, wid uint32, logP float
 		}
 		sk.ids[i] = id
 	}
-	de := DictEntry{Text: text, WordID: wid, SyllCount: uint8(len(sylls)), LogProb: logP}
+	de := DictEntry{Text: text, WordID: wid, SyllCount: uint8(len(sylls)), LogProb: logP, Flags: flags}
 	m.exact[sk] = append(m.exact[sk], de)
 	m.records = append(m.records, mockDictRec{key: sk, entry: de})
 	m.unigram[wid] = logP
@@ -1153,5 +1157,69 @@ func TestEngineNextWordPredictionWorkflow(t *testing.T) {
 	retAct := eng.ProcessKey(KeyEvent{Keyval: 0xFF0D, Name: "Return"})
 	if retAct.Type != ActionForward || len(retAct.Candidates) != 0 || retAct.AuxText != "" {
 		t.Fatalf("expected Return to close predictions and forward, got %+v", retAct)
+	}
+}
+
+type mockRareGuardReranker struct {
+	seenTexts []string
+}
+
+func (m *mockRareGuardReranker) Name() string { return "mock_rare_guard" }
+func (m *mockRareGuardReranker) Rerank(ctx stdctx.Context, req reranker.RerankRequest, dst []reranker.RerankScore) ([]reranker.RerankScore, error) {
+	m.seenTexts = m.seenTexts[:0]
+	for _, c := range req.Candidates {
+		m.seenTexts = append(m.seenTexts, c.Text)
+		sc := 0.0
+		if c.Text == "而" {
+			sc = 8.0 // would hijack if mistakenly sent to reranker
+		}
+		dst = append(dst, reranker.RerankScore{Index: c.Index, Score: sc, Confidence: 1.0})
+	}
+	return dst, nil
+}
+
+func TestRareReadingNotHijackedByBigramOrReranker(t *testing.T) {
+	cfg := config.DefaultConfig()
+	ms, ok := config.GetScheme("ms")
+	if !ok {
+		t.Fatal("missing ms scheme")
+	}
+	cfg.Scheme = ms
+	cfg.Reranker.Enabled = true
+	cfg.Reranker.BaseWeight = 0.35
+	cfg.Reranker.RerankWeight = 2.2
+
+	d := newMockEngineDict()
+	d.add([]string{"ran"}, "然", 1, -6.5)
+	d.add([]string{"neng"}, "能", 2, -7.0)
+	// Archaic/rare secondary reading 而->neng flagged with PostingFlagRareReading (1<<1).
+	d.addWithFlags([]string{"neng"}, "而", 3, -15.5, 1<<1)
+	d.bigram[[2]uint32{1, 3}] = -0.4 // strong text-only bigram for 然而
+	d.bigram[[2]uint32{1, 2}] = -9.4
+
+	rr := &mockRareGuardReranker{}
+
+	eng, err := NewEngine(cfg, EngineDeps{
+		Dict:     d,
+		User:     newMockEngineUserDict(),
+		Reranker: rr,
+	})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	defer eng.Close()
+
+	eng.SetSurroundingText("然", 1, 1)
+	act := typeASCII(eng, "ng")
+	if len(act.Candidates) < 2 {
+		t.Fatalf("expected >= 2 candidates for ng, got %+v", act.Candidates)
+	}
+	if act.Candidates[0].Text != "能" {
+		t.Fatalf("expected 能 as #1 for 然+ng, got #1=%s (%+v)", act.Candidates[0].Text, act.Candidates)
+	}
+	for _, txt := range rr.seenTexts {
+		if txt == "而" {
+			t.Fatalf("rare-reading candidate 而 should not be sent to text-only reranker, saw %v", rr.seenTexts)
+		}
 	}
 }

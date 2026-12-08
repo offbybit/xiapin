@@ -307,16 +307,43 @@ func Build(opts Options) (*BuildSummary, error) {
 		ws := wStats[m.text]
 		baseLP := wordLogP[m.text]
 		score := baseLP
+		var flags uint8
+		if !m.fromPrimary {
+			flags |= dict.PostingFlagExtended
+		}
 		if ws.maxRimeWeight > 0 {
 			if m.rimeWeight > 0 && m.rimeWeight < ws.maxRimeWeight {
-				pen := math.Log(float64(m.rimeWeight) / float64(ws.maxRimeWeight))
-				if pen < -6.0 {
-					pen = -6.0
+				ratio := float64(m.rimeWeight) / float64(ws.maxRimeWeight)
+				pen := math.Log(ratio)
+				if pen < -10.0 {
+					pen = -10.0
 				}
 				score += float32(pen)
+				if ws.isSingleChar && ratio < 0.002 {
+					flags |= dict.PostingFlagRareReading
+				}
 			} else if m.rimeWeight == 0 {
-				if m.fcitxBaseIdx >= 25000 {
-					score -= 2.0
+				if m.androidFreq > 0 {
+					if ws.maxReadingFreq > 0 && m.androidFreq < ws.maxReadingFreq {
+						pen := float32(m.androidFreq-ws.maxReadingFreq) / 300.0
+						if pen < -8.0 {
+							pen = -8.0
+						}
+						score += pen
+					} else {
+						score -= 2.5
+					}
+					if ws.isSingleChar && m.androidFreq < 2000 {
+						flags |= dict.PostingFlagRareReading
+					}
+				} else if ws.isSingleChar {
+					// Legacy pybase.mb-only or zero-weight archaic secondary reading of a character
+					// whose modern primary reading(s) exist in Rime (e.g. 而->neng, 不->fou, 家->jie).
+					score -= 8.5
+					if score > -15.5 {
+						score = -15.5
+					}
+					flags |= dict.PostingFlagRareReading
 				} else {
 					score -= 5.5
 				}
@@ -324,19 +351,26 @@ func Build(opts Options) (*BuildSummary, error) {
 		} else if ws.maxReadingFreq > 0 {
 			rf := m.readingFreq()
 			if rf > 0 && rf < ws.maxReadingFreq {
-				score += float32(rf-ws.maxReadingFreq) / 300.0
+				pen := float32(rf-ws.maxReadingFreq) / 300.0
+				if pen < -8.0 {
+					pen = -8.0
+				}
+				score += pen
+				if ws.isSingleChar && rf < 2000 {
+					flags |= dict.PostingFlagRareReading
+				}
 			} else if rf == 0 {
 				// Secondary reading only present in fcitx pybase/pyphrase while primary reading exists in android/open.
-				if m.fcitxBaseIdx >= 25000 {
-					score -= 2.0
+				if ws.isSingleChar {
+					score -= 7.5
+					if score > -15.5 {
+						score = -15.5
+					}
+					flags |= dict.PostingFlagRareReading
 				} else {
 					score -= 5.5
 				}
 			}
-		}
-		var flags uint8
-		if !m.fromPrimary {
-			flags |= 1
 		}
 		buildPostings = append(buildPostings, dict.BuildPosting{
 			Syllables: m.sylls,

@@ -64,6 +64,16 @@ type datSlot struct {
 	PostCount uint32
 }
 
+// Posting flags stored in postingEntry.Flags (bitmask).
+const (
+	// PostingFlagExtended marks an entry sourced only from extended/open-phrase corpora.
+	PostingFlagExtended uint8 = 1 << 0
+	// PostingFlagRareReading marks an archaic or ultra-rare secondary reading of a character
+	// (e.g. 而->neng, 不->fou, 说->shui, 大->dai, 的->di) so text-only Bigram and neural
+	// rerankers cannot hijack the syllable using the character's primary-reading probability.
+	PostingFlagRareReading uint8 = 1 << 1
+)
+
 // postingEntry is a 12-byte posting record pre-sorted descending by Score within a node.
 type postingEntry struct {
 	WordID    uint32

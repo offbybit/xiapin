@@ -15,6 +15,7 @@ const (
 	defaultBeamWidth     = 16
 	defaultMaxWordLen    = 8
 	maxSyllKeyCacheSize  = 4096
+	dictFlagRareReading  = uint8(1 << 1)
 )
 
 type CandidateSource uint8
@@ -106,6 +107,7 @@ type latticeEdge struct {
 	source             CandidateSource
 	isPartial          bool
 	isTrailingPartial  bool
+	rareReading        bool
 	syllKey            string
 	sylls              [defaultMaxWordLen]string
 	syllIDs            [defaultMaxWordLen]uint16
@@ -129,7 +131,8 @@ type beamNode struct {
 
 // CandidateMeta stores internal byte-span metadata parallel to []Candidate.
 type CandidateMeta struct {
-	RawEnd int
+	RawEnd      int
+	RareReading bool
 }
 
 // DecodeResult holds the decoded candidates, metadata, and winning syllable segmentation.
@@ -471,7 +474,7 @@ func (d *Decoder) expandLatticeDFS(
 			if dict != nil {
 				d.dictBuf = dict.LookupExact(syllSlice, limit, d.dictBuf[:0])
 				for _, de := range d.dictBuf {
-					d.addLatticeEdge(startPos, e.End, de.Text, de.WordID, de.SyllCount, float64(de.LogProb), 0, false, SourceDict, false, false, "", syllNames, syllSlice)
+					d.addLatticeEdge(startPos, e.End, de.Text, de.WordID, de.SyllCount, float64(de.LogProb), 0, false, SourceDict, false, false, (de.Flags&dictFlagRareReading) != 0, "", syllNames, syllSlice)
 				}
 			}
 
@@ -480,7 +483,7 @@ func (d *Decoder) expandLatticeDFS(
 				d.userBuf = user.Lookup(key, limit, d.userBuf[:0])
 				for _, ue := range d.userBuf {
 					wid, logP := resolveUserEntryScore(ue, dict)
-					d.addLatticeEdge(startPos, e.End, ue.Text, wid, uint8(depth+1), logP, ue.Freq, ue.IsPhrase, SourceUser, false, false, ue.SyllableKey, syllNames, syllSlice)
+					d.addLatticeEdge(startPos, e.End, ue.Text, wid, uint8(depth+1), logP, ue.Freq, ue.IsPhrase, SourceUser, false, false, false, ue.SyllableKey, syllNames, syllSlice)
 				}
 			}
 
@@ -497,7 +500,7 @@ func (d *Decoder) expandLatticeDFS(
 					d.dictBuf = dict.LookupPrefix(prefixIDs, e.Syllable, limit, d.dictBuf[:0])
 					for _, de := range d.dictBuf {
 						if int(de.SyllCount) == depth+1 {
-							d.addLatticeEdge(startPos, e.End, de.Text, de.WordID, de.SyllCount, float64(de.LogProb), 0, false, SourcePrefix, true, isTrailing, "", syllNames, d.syllIDBuf[:depth+1])
+							d.addLatticeEdge(startPos, e.End, de.Text, de.WordID, de.SyllCount, float64(de.LogProb), 0, false, SourcePrefix, true, isTrailing, (de.Flags&dictFlagRareReading) != 0, "", syllNames, d.syllIDBuf[:depth+1])
 						} else if depth == 0 && int(de.SyllCount) > depth+1 && startPos == skipSep(rawASCII, 0) && isTrailing {
 							d.emitPrefixExtensionCandidate(de, syllNames, d.syllIDBuf[:depth+1], endTarget, true)
 						}
@@ -513,7 +516,7 @@ func (d *Decoder) expandLatticeDFS(
 						}
 						if ueSyllCount == depth+1 {
 							wid, logP := resolveUserEntryScore(ue, dict)
-							d.addLatticeEdge(startPos, e.End, ue.Text, wid, uint8(ueSyllCount), logP, ue.Freq, ue.IsPhrase, SourceUser, true, isTrailing, ue.SyllableKey, syllNames, d.syllIDBuf[:depth+1])
+							d.addLatticeEdge(startPos, e.End, ue.Text, wid, uint8(ueSyllCount), logP, ue.Freq, ue.IsPhrase, SourceUser, true, isTrailing, false, ue.SyllableKey, syllNames, d.syllIDBuf[:depth+1])
 						} else if depth == 0 && ueSyllCount > depth+1 && startPos == skipSep(rawASCII, 0) && isTrailing {
 							d.emitUserPrefixExtensionCandidate(ue, ueSyllCount, syllNames, d.syllIDBuf[:depth+1], endTarget)
 						}
@@ -654,6 +657,7 @@ func (d *Decoder) addLatticeEdge(
 	source CandidateSource,
 	isPartial bool,
 	isTrailingPartial bool,
+	rareReading bool,
 	syllKey string,
 	syllNames []string,
 	syllIDs []uint16,
@@ -674,6 +678,7 @@ func (d *Decoder) addLatticeEdge(
 		source:            source,
 		isPartial:         isPartial,
 		isTrailingPartial: isTrailingPartial,
+		rareReading:       rareReading,
 		syllKey:           syllKey,
 		numSylls:          uint8(len(syllNames)),
 	}
@@ -696,34 +701,36 @@ func (d *Decoder) scoreTransition(
 	var bigramDelta float64
 	if prevWordID != 0 && dict != nil {
 		matched := false
-		if le.wordID != 0 {
-			if bg, ok := dict.LookupBigram(prevWordID, le.wordID); ok {
-				bigramDelta = d.cfg.BigramWeight * float64(bg)
-				matched = true
+		if !le.rareReading {
+			if le.wordID != 0 {
+				if bg, ok := dict.LookupBigram(prevWordID, le.wordID); ok {
+					bigramDelta = d.cfg.BigramWeight * float64(bg)
+					matched = true
+				}
 			}
-		}
-		// Statistical 2-char compound context fallback (e.g. 飞+机 -> 飞机).
-		// Only apply when the context suffix is NOT already a complete multi-char word
-		// (prevents false cross-word splices like 输入 + 行 -> 入行).
-		if !matched && prev == nil && d.curCtxPrevLen <= 1 && d.curCtxLastChar != "" && le.wordID != 0 && utf8.RuneCountInString(le.text) == 1 {
-			if len(d.curCtxLastChar)+len(le.text) <= len(d.compBuf) {
-				cn := copy(d.compBuf[:], d.curCtxLastChar)
-				cn += copy(d.compBuf[cn:], le.text)
-				compStr := unsafe.String(&d.compBuf[0], cn)
-				if compID, ok := dict.LookupWordID(compStr); ok && compID != 0 {
-					if compLP, ok := dict.LookupUnigram(compID); ok {
-						prevLP := float64(d.curCtxLastCharLogP)
-						if !d.hasCtxLastCharLogP {
-							prevLP = -6.0
+			// Statistical 2-char compound context fallback (e.g. 飞+机 -> 飞机).
+			// Only apply when the context suffix is NOT already a complete multi-char word
+			// (prevents false cross-word splices like 输入 + 行 -> 入行).
+			if !matched && prev == nil && d.curCtxPrevLen <= 1 && d.curCtxLastChar != "" && le.wordID != 0 && utf8.RuneCountInString(le.text) == 1 {
+				if len(d.curCtxLastChar)+len(le.text) <= len(d.compBuf) {
+					cn := copy(d.compBuf[:], d.curCtxLastChar)
+					cn += copy(d.compBuf[cn:], le.text)
+					compStr := unsafe.String(&d.compBuf[0], cn)
+					if compID, ok := dict.LookupWordID(compStr); ok && compID != 0 {
+						if compLP, ok := dict.LookupUnigram(compID); ok {
+							prevLP := float64(d.curCtxLastCharLogP)
+							if !d.hasCtxLastCharLogP {
+								prevLP = -6.0
+							}
+							condLP := float64(compLP) - prevLP
+							if condLP > -0.5 {
+								condLP = -0.5
+							} else if condLP < -12.0 {
+								condLP = -12.0
+							}
+							bigramDelta = d.cfg.BigramWeight * condLP
+							matched = true
 						}
-						condLP := float64(compLP) - prevLP
-						if condLP > -0.5 {
-							condLP = -0.5
-						} else if condLP < -12.0 {
-							condLP = -12.0
-						}
-						bigramDelta = d.cfg.BigramWeight * condLP
-						matched = true
 					}
 				}
 			}
@@ -870,19 +877,19 @@ func (d *Decoder) emitSingleEdgeCandidateWithFlags(le *latticeEdge, node beamNod
 			TotalScore:      total,
 		},
 	}
-	d.upsertCandidateWithFlags(cand, rawEnd, flags)
+	d.upsertCandidateWithFlags(cand, CandidateMeta{RawEnd: rawEnd, RareReading: le.rareReading}, flags)
 }
 
 func (d *Decoder) upsertCandidate(cand Candidate, rawEnd int) {
-	d.upsertCandidateWithFlags(cand, rawEnd, 0)
+	d.upsertCandidateWithFlags(cand, CandidateMeta{RawEnd: rawEnd}, 0)
 }
 
-func (d *Decoder) upsertCandidateWithFlags(cand Candidate, rawEnd int, flags uint8) {
+func (d *Decoder) upsertCandidateWithFlags(cand Candidate, meta CandidateMeta, flags uint8) {
 	if existingIdx, ok := d.seenText[cand.Text]; ok {
 		if cand.Score > d.candBuf[existingIdx].Score {
 			d.candBuf[existingIdx] = cand
-			d.metaBuf[existingIdx] = CandidateMeta{RawEnd: rawEnd}
-			d.candSpan[existingIdx] = rawEnd
+			d.metaBuf[existingIdx] = meta
+			d.candSpan[existingIdx] = meta.RawEnd
 			d.candFlags[existingIdx] = flags
 		}
 		return
@@ -890,8 +897,8 @@ func (d *Decoder) upsertCandidateWithFlags(cand Candidate, rawEnd int, flags uin
 	idx := len(d.candBuf)
 	d.seenText[cand.Text] = idx
 	d.candBuf = append(d.candBuf, cand)
-	d.metaBuf = append(d.metaBuf, CandidateMeta{RawEnd: rawEnd})
-	d.candSpan = append(d.candSpan, rawEnd)
+	d.metaBuf = append(d.metaBuf, meta)
+	d.candSpan = append(d.candSpan, meta.RawEnd)
 	d.candFlags = append(d.candFlags, flags)
 }
 

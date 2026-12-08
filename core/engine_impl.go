@@ -1675,6 +1675,9 @@ func (e *engineImpl) applyRerankerSyncLocked(ctxPrefix string) {
 	}
 	e.rerankCands = e.rerankCands[:0]
 	for i := 0; i < topK; i++ {
+		if i < len(e.candMeta) && e.candMeta[i].RareReading {
+			continue
+		}
 		c := e.candidates[i]
 		e.rerankCands = append(e.rerankCands, reranker.RerankCandidate{
 			Index:       i,
@@ -1684,6 +1687,9 @@ func (e *engineImpl) applyRerankerSyncLocked(ctxPrefix string) {
 			LMScore:     c.Breakdown.LMScore,
 			UserScore:   c.Breakdown.UserFreqScore,
 		})
+	}
+	if len(e.rerankCands) == 0 {
+		return
 	}
 	var topSyll string
 	if len(e.candidates) > 0 {
@@ -1742,17 +1748,24 @@ func (e *engineImpl) runPauseRerank(gen uint64) {
 		topK = len(e.candidates)
 	}
 	topSyll := e.candidates[0].SyllableKey
-	reqCands := make([]reranker.RerankCandidate, topK)
+	reqCands := make([]reranker.RerankCandidate, 0, topK)
 	for i := 0; i < topK; i++ {
+		if i < len(e.candMeta) && e.candMeta[i].RareReading {
+			continue
+		}
 		c := e.candidates[i]
-		reqCands[i] = reranker.RerankCandidate{
+		reqCands = append(reqCands, reranker.RerankCandidate{
 			Index:       i,
 			Text:        c.Text,
 			SyllableKey: c.SyllableKey,
 			BaseScore:   c.Score,
 			LMScore:     c.Breakdown.LMScore,
 			UserScore:   c.Breakdown.UserFreqScore,
-		}
+		})
+	}
+	if len(reqCands) == 0 {
+		e.stateMu.Unlock()
+		return
 	}
 	timeoutMs := e.cfg.Reranker.TimeoutMs
 	if timeoutMs <= 0 {
@@ -1841,17 +1854,23 @@ func applyRerankFusion(
 	fusedBuf []reranker.RerankScore,
 	rankBuf []int,
 ) ([]reranker.RerankScore, []int) {
+	minRaw := 0.0
 	for i := range scores {
 		if math.IsNaN(scores[i].Score) || math.IsInf(scores[i].Score, 0) {
 			return fusedBuf, rankBuf
+		}
+		if scores[i].Score < minRaw {
+			minRaw = scores[i].Score
 		}
 	}
 
 	fused := reranker.FuseScores(reqCands, scores, weights, fusedBuf[:0])
 
-	for i := 0; i < topK && i < len(fused); i++ {
+	for i := 0; i < topK; i++ {
 		var rawRerank float64
-		if i < len(scores) && scores[i].Index == i {
+		if i < len(meta) && meta[i].RareReading {
+			rawRerank = minRaw
+		} else if i < len(scores) && scores[i].Index == i {
 			rawRerank = scores[i].Score
 		} else {
 			for _, s := range scores {
@@ -1861,9 +1880,10 @@ func applyRerankFusion(
 				}
 			}
 		}
+		total := weights.BaseWeight*cands[i].Score + weights.RerankWeight*rawRerank
 		cands[i].Breakdown.RerankScore = weights.RerankWeight * rawRerank
-		cands[i].Breakdown.TotalScore = fused[i].Score
-		cands[i].Score = fused[i].Score
+		cands[i].Breakdown.TotalScore = total
+		cands[i].Score = total
 	}
 
 	if topK > 1 {
