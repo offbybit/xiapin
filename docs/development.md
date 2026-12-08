@@ -89,7 +89,7 @@ for f in config.json vocab.txt pytorch_model.bin; do
     -o "data/models/gpt2_distil_zh/$f"
 done
 python3 tools/export_gpt2.py
-install -Dm644 data/models/gpt2_distil_zh_q8.bin ~/.local/share/shuangpin/gpt2_distil_zh_q8.bin
+install -Dm644 data/models/gpt2_distil_zh_q8.bin ~/.local/share/xiapin/gpt2_distil_zh_q8.bin
 ```
 
 ### 3. 按框架编译与安装
@@ -111,15 +111,15 @@ install -Dm755 bin/libxiapin.so ~/.local/lib/libxiapin.so && fcitx5 -r
 
 ```bash
 # 单次测试候选排序与得分拆解（只读不写入个人词库）
-./bin/ime-cli -config ~/.config/shuangpin/config.json -userdb ~/.local/share/shuangpin \
+./bin/ime-cli -config ~/.config/xiapin/config.json -userdb ~/.local/share/xiapin \
   -context "他的死穴也恰好藏在这三条" -keys "gsli"
 
 # 对比关闭 AI 时的基础排序
-./bin/ime-cli -config ~/.config/shuangpin/config.json -rerank-mode noop \
+./bin/ime-cli -config ~/.config/xiapin/config.json -rerank-mode noop \
   -context "他的死穴也恰好藏在这三条" -keys "gsli"
 
 # 交互式 REPL（输入 "上下文|双拼按键" 连续调试）
-./bin/ime-cli -config ~/.config/shuangpin/config.json
+./bin/ime-cli -config ~/.config/xiapin/config.json
 
 # 运行全套测试、基准压测与发布打包
 make test

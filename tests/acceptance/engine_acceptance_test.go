@@ -535,6 +535,7 @@ func TestNavigationSelectionBackspaceEscapeEnter(t *testing.T) {
 	}
 
 	// CursorDown across page boundary.
+	eng.Reset()
 	typeASCII(eng, "udpn")
 	for i := 0; i < 5; i++ {
 		act = eng.CursorDown()

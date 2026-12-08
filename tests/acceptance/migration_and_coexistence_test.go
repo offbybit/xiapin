@@ -443,7 +443,7 @@ func TestIBusDBusWireAndSurroundingTextHook(t *testing.T) {
 
 	// Prepare isolated HOME with shuangpin.dict at default path.
 	fakeHome := filepath.Join(tmpDir, "home")
-	defaultDictDst := filepath.Join(fakeHome, ".local", "share", "shuangpin", "shuangpin.dict")
+	defaultDictDst := filepath.Join(fakeHome, ".local", "share", "xiapin", "shuangpin.dict")
 	if err := os.MkdirAll(filepath.Dir(defaultDictDst), 0o755); err != nil {
 		t.Fatal(err)
 	}

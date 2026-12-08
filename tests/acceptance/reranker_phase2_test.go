@@ -763,9 +763,9 @@ func TestPhase2HostIsolationReadOnly(t *testing.T) {
 			filepath.Join(home, ".xinputrc"),
 			filepath.Join(home, ".config", "ibus"),
 			filepath.Join(home, ".config", "fcitx"),
-			filepath.Join(home, ".config", "shuangpin"),
+			filepath.Join(home, ".config", "xiapin"),
 			filepath.Join(home, ".local", "share", "ibus"),
-			filepath.Join(home, ".local", "share", "shuangpin"),
+			filepath.Join(home, ".local", "share", "xiapin"),
 		)
 	}
 

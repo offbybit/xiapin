@@ -5,7 +5,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 BIN_DIR="${HOME}/.local/bin"
-DATA_DIR="${HOME}/.local/share/shuangpin"
+DATA_DIR="${HOME}/.local/share/xiapin"
 IBUS_COMP_DIR="${HOME}/.local/share/ibus/component"
 EXEC_BIN="${BIN_DIR}/ibus-engine-shuangpin"
 XML_FILE="${IBUS_COMP_DIR}/xiapin.xml"

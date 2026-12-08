@@ -49,12 +49,12 @@
 sudo apt install ./xiapin_0.1.1_amd64.deb
 
 # 2. 解压词库和离线 AI 模型到用户目录
-mkdir -p ~/.local/share/shuangpin ~/.config/shuangpin
-tar -xzf xiapin-data-rime-ice-v0.1.1.tar.gz --strip-components=1 -C ~/.local/share/shuangpin --wildcards '*/shuangpin.dict'
-tar -xzf xiapin-model-gpt2-zh-q8-v0.1.1.tar.gz --strip-components=1 -C ~/.local/share/shuangpin --wildcards '*/gpt2_distil_zh_q8.bin'
+mkdir -p ~/.local/share/xiapin ~/.config/xiapin
+tar -xzf xiapin-data-rime-ice-v0.1.1.tar.gz --strip-components=1 -C ~/.local/share/xiapin --wildcards '*/shuangpin.dict'
+tar -xzf xiapin-model-gpt2-zh-q8-v0.1.1.tar.gz --strip-components=1 -C ~/.local/share/xiapin --wildcards '*/gpt2_distil_zh_q8.bin'
 
 # 3. 复制默认配置文件
-cp /usr/share/doc/xiapin/config.example.json ~/.config/shuangpin/config.json
+cp /usr/share/doc/xiapin/config.example.json ~/.config/xiapin/config.json
 ```
 
 安装完成后按你使用的桌面框架启用：
@@ -72,13 +72,13 @@ cd xiapin-v0.1.1-linux-amd64
 # 按你的框架选择安装：--ibus / --fcitx4 / --all
 ./install.sh --ibus
 ```
-然后同样将下载的 `shuangpin.dict` 和 `gpt2_distil_zh_q8.bin` 解压放入 `~/.local/share/shuangpin/` 即可。
+然后同样将下载的 `shuangpin.dict` 和 `gpt2_distil_zh_q8.bin` 解压放入 `~/.local/share/xiapin/` 即可。
 
 ---
 
 ## 配置与常用快捷键
 
-配置文件位于 `~/.config/shuangpin/config.json`：
+配置文件位于 `~/.config/xiapin/config.json`：
 
 ```json
 {
@@ -96,7 +96,7 @@ cd xiapin-v0.1.1-linux-amd64
     "top_k": 16,
     "base_weight": 0.35,
     "rerank_weight": 2.2,
-    "model_path": "~/.local/share/shuangpin/gpt2_distil_zh_q8.bin"
+    "model_path": "~/.local/share/xiapin/gpt2_distil_zh_q8.bin"
   },
   "predict": {
     "enabled": true,
@@ -117,7 +117,7 @@ cd xiapin-v0.1.1-linux-amd64
   - `Ctrl+Delete`：删除当前选中的用户自造词
 - **迁移旧输入法个人词库**（可选，只读不修改原配置）：
   ```bash
-  xiapin-migrate -out ~/.local/share/shuangpin
+  xiapin-migrate -out ~/.local/share/xiapin
   ```
 
 ---

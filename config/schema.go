@@ -535,10 +535,10 @@ func DefaultConfig() Config {
 			Icon:          "✦",
 		},
 		Paths: PathsConfig{
-			DictPath:   filepath.Join(home, ".local", "share", "shuangpin", "shuangpin.dict"),
-			UserDBPath: filepath.Join(home, ".local", "share", "shuangpin"),
-			ConfigPath: filepath.Join(home, ".config", "shuangpin", "config.json"),
-			LogPath:    filepath.Join(home, ".local", "share", "shuangpin", "shuangpin.log"),
+			DictPath:   filepath.Join(home, ".local", "share", "xiapin", "shuangpin.dict"),
+			UserDBPath: filepath.Join(home, ".local", "share", "xiapin"),
+			ConfigPath: filepath.Join(home, ".config", "xiapin", "config.json"),
+			LogPath:    filepath.Join(home, ".local", "share", "xiapin", "xiapin.log"),
 		},
 		Debug: false,
 	}

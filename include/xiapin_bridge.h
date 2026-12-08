@@ -29,8 +29,8 @@ extern "C" {
 
 /*
  * Global runtime lifecycle (loads shared mmap dictionary + userdb + config once).
- * Any path parameter may be NULL or "" to use defaults (~/.config/shuangpin/config.json,
- * ~/.local/share/shuangpin/shuangpin.dict, ~/.local/share/shuangpin).
+ * Any path parameter may be NULL or "" to use defaults (~/.config/xiapin/config.json,
+ * ~/.local/share/xiapin/shuangpin.dict, ~/.local/share/xiapin).
  * Returns 0 on success, negative on error.
  */
 int spp_global_init(const char* config_path, const char* dict_path, const char* userdb_dir);

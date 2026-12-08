@@ -53,7 +53,7 @@
     "base_weight": 1.0,
     "rerank_weight": 2.0,
     "model_path": "",
-    "uds_socket": "~/.local/share/shuangpin/rerank.sock",
+    "uds_socket": "~/.local/share/xiapin/rerank.sock",
     "http_endpoint": "http://127.0.0.1:18080/rerank",
     "max_failures": 3,
     "cooldown_ms": 2000

@@ -14,7 +14,7 @@ FILES=(
     "${HOME}/.local/share/ibus/component/xiapin.xml"
     "${HOME}/.local/share/ibus/component/shuangpingpro.xml"
     "${HOME}/.local/share/ibus/component/shuangpin.xml"
-    "${HOME}/.local/share/shuangpin/shuangpin.dict"
+    "${HOME}/.local/share/xiapin/shuangpin.dict"
 )
 
 for f in "${FILES[@]}"; do
@@ -25,10 +25,10 @@ for f in "${FILES[@]}"; do
 done
 
 if [[ "${PURGE}" == "true" ]]; then
-    rm -rf "${HOME}/.local/share/shuangpin" "${HOME}/.config/shuangpin"
+    rm -rf "${HOME}/.local/share/xiapin" "${HOME}/.config/xiapin"
     echo "[uninstall] Purged user data/config directories for shuangpin."
 else
-    echo "[uninstall] Preserved userdb/config under ~/.local/share/shuangpin and ~/.config/shuangpin (use --purge to remove)."
+    echo "[uninstall] Preserved userdb/config under ~/.local/share/xiapin and ~/.config/xiapin (use --purge to remove)."
 fi
 
 echo "[uninstall] All other system/user IM configurations were left untouched."

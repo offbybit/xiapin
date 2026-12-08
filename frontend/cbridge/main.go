@@ -194,7 +194,7 @@ func initGlobalGo(configPath, dictPath, userdbDir string) error {
 		if fileExists("data/shuangpin.dict") {
 			cfg.Paths.DictPath = "data/shuangpin.dict"
 		} else if home, err := os.UserHomeDir(); err == nil {
-			cand := filepath.Join(home, ".local", "share", "shuangpin", "shuangpin.dict")
+			cand := filepath.Join(home, ".local", "share", "xiapin", "shuangpin.dict")
 			if fileExists(cand) {
 				cfg.Paths.DictPath = cand
 			}

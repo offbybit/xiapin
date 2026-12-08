@@ -13,7 +13,7 @@ func main() {
 	if err != nil || home == "" {
 		home = "."
 	}
-	defaultOut := filepath.Join(home, ".local", "share", "shuangpin")
+	defaultOut := filepath.Join(home, ".local", "share", "xiapin")
 
 	var fromStr string
 	var src string

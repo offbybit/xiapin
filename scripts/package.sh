@@ -78,8 +78,8 @@ MODE="${1:---ibus}"
 
 LOCAL_BIN="${HOME}/.local/bin"
 LOCAL_LIB="${HOME}/.local/lib"
-DATA_DIR="${HOME}/.local/share/shuangpin"
-CFG_DIR="${HOME}/.config/shuangpin"
+DATA_DIR="${HOME}/.local/share/xiapin"
+CFG_DIR="${HOME}/.config/xiapin"
 IBUS_COMP_DIR="${HOME}/.local/share/ibus/component"
 
 mkdir -p "${LOCAL_BIN}" "${LOCAL_LIB}" "${DATA_DIR}" "${CFG_DIR}"
@@ -261,8 +261,8 @@ if [[ "${INCLUDE_ASSETS}" == "1" ]]; then
 XiaPin (虾拼) 2.26M-Word Modern Chinese Shuangpin Dictionary (SHPBIND1, rime-ice)
 
 Install:
-  mkdir -p ~/.local/share/shuangpin
-  install -m 0644 shuangpin.dict ~/.local/share/shuangpin/shuangpin.dict
+  mkdir -p ~/.local/share/xiapin
+  install -m 0644 shuangpin.dict ~/.local/share/xiapin/shuangpin.dict
 EOF
     DICT_TAR="${DIST_DIR}/xiapin-data-rime-ice-v${VERSION}.tar.gz"
     tar -C "${STAGE_DIR}" -czf "${DICT_TAR}" "xiapin-data-rime-ice-v${VERSION}"
@@ -278,8 +278,8 @@ XiaPin (虾拼) Pure-C99 INT8 Causal Chinese GPT-2 Reranker Model (~57 MiB)
 Derived from uer/gpt2-distil-chinese-cluecorpussmall (quantized row-wise INT8).
 
 Install:
-  mkdir -p ~/.local/share/shuangpin
-  install -m 0644 gpt2_distil_zh_q8.bin ~/.local/share/shuangpin/gpt2_distil_zh_q8.bin
+  mkdir -p ~/.local/share/xiapin
+  install -m 0644 gpt2_distil_zh_q8.bin ~/.local/share/xiapin/gpt2_distil_zh_q8.bin
 EOF
     MODEL_TAR="${DIST_DIR}/xiapin-model-gpt2-zh-q8-v${VERSION}.tar.gz"
     tar -C "${STAGE_DIR}" -czf "${MODEL_TAR}" "xiapin-model-gpt2-zh-q8-v${VERSION}"
