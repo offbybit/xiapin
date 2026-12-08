@@ -1037,3 +1037,121 @@ func TestEngineContextRerankerRanHouZaiDisambiguation(t *testing.T) {
 		t.Fatalf("expected 在 #1 after '比如人的姓名，我先输入姓名然后再', got %+v", act2.Candidates)
 	}
 }
+
+type mockPredictorReranker struct {
+	predsBySuffix map[string][]reranker.Prediction
+}
+
+func (m *mockPredictorReranker) Name() string { return "mock_predictor" }
+
+func (m *mockPredictorReranker) Rerank(_ stdctx.Context, _ reranker.RerankRequest, dst []reranker.RerankScore) ([]reranker.RerankScore, error) {
+	return dst[:0], nil
+}
+
+func (m *mockPredictorReranker) PredictNext(_ stdctx.Context, prefix string, maxPreds int, dst []reranker.Prediction) ([]reranker.Prediction, error) {
+	dst = dst[:0]
+	for suf, ps := range m.predsBySuffix {
+		if strings.HasSuffix(prefix, suf) {
+			for i := 0; i < len(ps) && i < maxPreds; i++ {
+				dst = append(dst, ps[i])
+			}
+			return dst, nil
+		}
+	}
+	return dst, nil
+}
+
+func TestEngineNextWordPredictionWorkflow(t *testing.T) {
+	cfg := config.DefaultConfig()
+	ms, ok := config.GetScheme("ms")
+	if !ok {
+		t.Fatal("missing ms scheme")
+	}
+	cfg.Scheme = ms
+	cfg.Reranker.Enabled = true
+	cfg.Predict.Enabled = true
+	cfg.Predict.CommitOnSpace = true
+	cfg.Predict.Icon = "✦"
+
+	dict := newMockEngineDict()
+	dict.add([]string{"bu", "hao"}, "不好", 1, -6.0)
+	dict.add([]string{"yi", "si"}, "意思", 2, -6.5)
+	dict.add([]string{"chi"}, "吃", 3, -7.0)
+	dict.add([]string{"yong"}, "用", 4, -7.2)
+	dict.add([]string{"a"}, "啊", 5, -7.5)
+	dict.add([]string{"ni", "hao"}, "你好", 6, -6.0)
+
+	pred := &mockPredictorReranker{
+		predsBySuffix: map[string][]reranker.Prediction{
+			"不好意思": {
+				{Text: "啊", Score: -1.4},
+				{Text: "吃", Score: -2.8},
+			},
+			"不好": {
+				{Text: "意", Score: -1.59},
+				{Text: "意思", Score: -1.59}, // condLP=0.0 -> must suppress half-word "意"
+				{Text: "吃", Score: -1.95},
+				{Text: "吃给", Score: -2.05}, // NOT in dict -> must be filtered out
+				{Text: "用", Score: -2.18},
+			},
+		},
+	}
+
+	eng, err := NewEngine(cfg, EngineDeps{
+		Dict:     dict,
+		User:     newMockEngineUserDict(),
+		Reranker: pred,
+	})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	defer eng.Close()
+
+	// 1. Type "buhk" ("不好") and commit with Space -> popup stays open with predictions + tiny icon.
+	_ = typeASCII(eng, "buhk")
+	commitAct := eng.ProcessKey(KeyEvent{Keyval: ' ', Char: ' ', Name: "space"})
+	if commitAct.Type != ActionCommit || commitAct.CommitText != "不好" {
+		t.Fatalf("expected commit 不好, got %+v", commitAct)
+	}
+	if commitAct.Preedit.Display != "" || commitAct.AuxText != "✦" {
+		t.Fatalf("expected empty preedit + tiny icon ✦, got preedit=%q aux=%q", commitAct.Preedit.Display, commitAct.AuxText)
+	}
+	if len(commitAct.Candidates) != 3 || commitAct.Candidates[0].Text != "意思" || commitAct.Candidates[1].Text != "吃" || commitAct.Candidates[2].Text != "用" {
+		t.Fatalf("expected filtered predictions [意思 吃 用], got %+v", commitAct.Candidates)
+	}
+	if commitAct.Candidates[0].Source != SourcePredict {
+		t.Fatalf("expected SourcePredict, got %v", commitAct.Candidates[0].Source)
+	}
+
+	// 2. Press '1' (existing shortcut) -> commits "意思" and refreshes predictions for "不好意思".
+	selAct := eng.ProcessKey(KeyEvent{Keyval: '1', Char: '1'})
+	if selAct.Type != ActionCommit || selAct.CommitText != "意思" {
+		t.Fatalf("expected commit 意思, got %+v", selAct)
+	}
+	if len(selAct.Candidates) == 0 || selAct.Candidates[0].Text != "啊" {
+		t.Fatalf("expected refreshed prediction 啊 after 不好意思, got %+v", selAct.Candidates)
+	}
+
+	// 3. Press Esc -> closes floating prediction popup without forwarding Esc.
+	escAct := eng.ProcessKey(KeyEvent{Keyval: 0xFF1B, Name: "Escape"})
+	if escAct.Type != ActionUpdate || !escAct.Handled || len(escAct.Candidates) != 0 || escAct.AuxText != "" {
+		t.Fatalf("expected Esc to close prediction popup cleanly, got %+v", escAct)
+	}
+
+	// 4. Re-enter prediction mode, then type 'n' -> seamlessly switches to normal Shuangpin composing!
+	_ = typeASCII(eng, "buhk")
+	_ = eng.ProcessKey(KeyEvent{Keyval: ' ', Char: ' ', Name: "space"})
+	typeAct := eng.ProcessKey(KeyEvent{Keyval: 'n', Char: 'n'})
+	if typeAct.Type != ActionUpdate || typeAct.Preedit.RawASCII != "n" || typeAct.AuxText != "" {
+		t.Fatalf("expected typing 'n' to replace predictions with Shuangpin preedit, got %+v", typeAct)
+	}
+
+	// 5. Enter / BackSpace while predicting must hide popup AND forward key to app.
+	_ = eng.Reset()
+	_ = typeASCII(eng, "buhk")
+	_ = eng.ProcessKey(KeyEvent{Keyval: ' ', Char: ' ', Name: "space"})
+	retAct := eng.ProcessKey(KeyEvent{Keyval: 0xFF0D, Name: "Return"})
+	if retAct.Type != ActionForward || len(retAct.Candidates) != 0 || retAct.AuxText != "" {
+		t.Fatalf("expected Return to close predictions and forward, got %+v", retAct)
+	}
+}

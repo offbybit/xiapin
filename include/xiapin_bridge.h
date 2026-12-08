@@ -74,6 +74,7 @@ int spp_engine_get_cursor_in_page(uint64_t handle);
 int spp_engine_copy_commit_text(uint64_t handle, char* buf, int buf_cap);
 int spp_engine_copy_preedit(uint64_t handle, char* buf, int buf_cap);
 int spp_engine_copy_raw_ascii(uint64_t handle, char* buf, int buf_cap);
+int spp_engine_copy_aux_text(uint64_t handle, char* buf, int buf_cap);
 int spp_engine_get_page_candidate_count(uint64_t handle);
 int spp_engine_copy_page_candidate(uint64_t handle, int idx_in_page, char* buf, int buf_cap);
 

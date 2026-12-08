@@ -21,6 +21,7 @@
 typedef struct _FcitxXiaPin {
     FcitxInstance* owner;
     uint64_t handle;
+    int ui_visible;
 } FcitxXiaPin;
 
 static uint32_t translate_fcitx4_mods(unsigned int state) {
@@ -52,9 +53,12 @@ static void sync_surrounding_text(FcitxXiaPin* spp) {
 static void clear_ui(FcitxXiaPin* spp) {
     FcitxInputState* input = FcitxInstanceGetInputState(spp->owner);
     FcitxInstanceCleanInputWindow(spp->owner);
+    FcitxInputStateSetIsInRemind(input, false);
     FcitxMessagesSetMessageCount(FcitxInputStateGetClientPreedit(input), 0);
     FcitxMessagesSetMessageCount(FcitxInputStateGetPreedit(input), 0);
+    FcitxMessagesSetMessageCount(FcitxInputStateGetAuxUp(input), 0);
     FcitxCandidateWordReset(FcitxInputStateGetCandidateList(input));
+    spp->ui_visible = 0;
 }
 
 static INPUT_RETURN_VALUE spp_get_cand_word(void* arg, FcitxCandidateWord* candWord);
@@ -65,21 +69,36 @@ static void sync_ui_from_engine(FcitxXiaPin* spp) {
 
     char preedit[512];
     char raw[512];
+    char aux[128];
     int plen = spp_engine_copy_preedit(spp->handle, preedit, (int)sizeof(preedit));
     spp_engine_copy_raw_ascii(spp->handle, raw, (int)sizeof(raw));
+    int alen = spp_engine_copy_aux_text(spp->handle, aux, (int)sizeof(aux));
 
     FcitxMessages* clientPreedit = FcitxInputStateGetClientPreedit(input);
     FcitxMessages* preeditMsg = FcitxInputStateGetPreedit(input);
+    FcitxMessages* auxUp = FcitxInputStateGetAuxUp(input);
     FcitxMessagesSetMessageCount(clientPreedit, 0);
     FcitxMessagesSetMessageCount(preeditMsg, 0);
+    FcitxMessagesSetMessageCount(auxUp, 0);
+
+    int count = spp_engine_get_page_candidate_count(spp->handle);
 
     if (plen > 0) {
+        FcitxInputStateSetIsInRemind(input, false);
         FcitxMessagesAddMessageAtLast(clientPreedit, MSG_INPUT, "%s", preedit);
         FcitxMessagesAddMessageAtLast(preeditMsg, MSG_INPUT, "%s", preedit);
         FcitxInputStateSetClientCursorPos(input, plen);
         FcitxInputStateSetCursorPos(input, plen);
         FcitxInputStateSetShowCursor(input, true);
+    } else if (count > 0) {
+        /* Contextual AI prediction popup: empty client preedit + tiny icon indicator */
+        FcitxInputStateSetIsInRemind(input, true);
+        FcitxInputStateSetShowCursor(input, false);
+        if (alen > 0) {
+            FcitxMessagesAddMessageAtLast(auxUp, MSG_TIPS, "%s", aux);
+        }
     } else {
+        FcitxInputStateSetIsInRemind(input, false);
         FcitxInputStateSetShowCursor(input, false);
     }
 
@@ -91,7 +110,6 @@ static void sync_ui_from_engine(FcitxXiaPin* spp) {
         FcitxCandidateWordSetPageSize(candList, pageSize);
     }
 
-    int count = spp_engine_get_page_candidate_count(spp->handle);
     int cursorIdx = spp_engine_get_cursor_in_page(spp->handle);
     char cbuf[256];
     for (int i = 0; i < count; i++) {
@@ -108,10 +126,12 @@ static void sync_ui_from_engine(FcitxXiaPin* spp) {
         FcitxCandidateWordAppend(candList, &cw);
     }
 
+    spp->ui_visible = (plen > 0 || count > 0) ? 1 : 0;
     FcitxUIUpdateInputWindow(spp->owner);
 }
 
 static INPUT_RETURN_VALUE apply_action(FcitxXiaPin* spp, int action) {
+    int activeUI = spp_engine_is_composing(spp->handle) || (spp_engine_get_page_candidate_count(spp->handle) > 0);
     if (action == SPP_ACTION_COMMIT) {
         char commitBuf[1024];
         int clen = spp_engine_copy_commit_text(spp->handle, commitBuf, (int)sizeof(commitBuf));
@@ -119,7 +139,7 @@ static INPUT_RETURN_VALUE apply_action(FcitxXiaPin* spp, int action) {
         if (clen > 0 && ic != NULL) {
             FcitxInstanceCommitString(spp->owner, ic, commitBuf);
         }
-        if (spp_engine_is_composing(spp->handle)) {
+        if (activeUI) {
             sync_ui_from_engine(spp);
         } else {
             clear_ui(spp);
@@ -128,11 +148,20 @@ static INPUT_RETURN_VALUE apply_action(FcitxXiaPin* spp, int action) {
         return IRV_DISPLAY_MESSAGE;
     }
     if (action == SPP_ACTION_UPDATE) {
-        sync_ui_from_engine(spp);
+        if (activeUI) {
+            sync_ui_from_engine(spp);
+        } else {
+            clear_ui(spp);
+            FcitxUIUpdateInputWindow(spp->owner);
+        }
         return IRV_DISPLAY_MESSAGE;
     }
     if (action == SPP_ACTION_NONE) {
         return IRV_DO_NOTHING;
+    }
+    if (spp->ui_visible && !activeUI) {
+        clear_ui(spp);
+        FcitxUIUpdateInputWindow(spp->owner);
     }
     return IRV_TO_PROCESS;
 }

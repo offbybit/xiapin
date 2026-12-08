@@ -139,6 +139,38 @@ int main(int argc, char** argv) {
     printf("  +2 char prefix inc: p50=%.3f ms | p99=%.3f ms\n", lats_inc[iters/2], lats_inc[(iters*99)/100]);
     printf("  2-char 6-branch:    p50=%.3f ms | p99=%.3f ms\n", lats2[iters/2], lats2[(iters*99)/100]);
 
+    /* Test ime_predict_next (still tracking zero hot-path allocs!) */
+    const char* pred_ctxs[] = {
+        "非常",
+        "不好",
+        "帮我发一封",
+        "今天天气",
+        "他的死穴也恰好藏在这三条",
+    };
+    g_track = 1;
+    printf("\nNext-word predictions (ime_predict_next):\n");
+    for (int i = 0; i < (int)(sizeof(pred_ctxs) / sizeof(pred_ctxs[0])); i++) {
+        char pbuf[512];
+        float pscores[16];
+        int pcnt = 0;
+        double s = now_ms();
+        rc = ime_predict_next(pred_ctxs[i], 12, pbuf, (int)sizeof(pbuf), pscores, &pcnt);
+        double dt = now_ms() - s;
+        if (rc != IME_RERANK_OK || pcnt <= 0) {
+            fprintf(stderr, "ERROR: ime_predict_next(%s) failed rc=%d cnt=%d\n", pred_ctxs[i], rc, pcnt);
+            return 4;
+        }
+        printf("  [%.2f ms] \"%s\" ->", dt, pred_ctxs[i]);
+        const char* cur = pbuf;
+        for (int k = 0; k < pcnt && k < 10; k++) {
+            printf(" %s(%.2f)", cur, pscores[k]);
+            while (*cur != '\0') cur++;
+            cur++;
+        }
+        printf("\n");
+    }
+    g_track = 0;
+
     ime_rerank_free();
     if (g_allocs != 0 || g_frees != 0) {
         fprintf(stderr, "ERROR: hot-path heap allocations detected!\n");

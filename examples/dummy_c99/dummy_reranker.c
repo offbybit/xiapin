@@ -326,6 +326,23 @@ int ime_rerank(const char* prefix_utf8,
     return IME_RERANK_OK;
 }
 
+int ime_predict_next(const char* prefix_utf8,
+                     int max_preds,
+                     char* out_buf,
+                     int out_buf_cap,
+                     float* out_scores,
+                     int* out_count) {
+    (void)prefix_utf8;
+    (void)max_preds;
+    (void)out_buf;
+    (void)out_buf_cap;
+    (void)out_scores;
+    if (out_count != NULL) {
+        *out_count = 0;
+    }
+    return g_initialized ? IME_RERANK_OK : IME_RERANK_ERR_UNINIT;
+}
+
 void ime_rerank_free(void) {
     g_initialized = 0;
 }

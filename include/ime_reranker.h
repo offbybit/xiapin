@@ -35,6 +35,20 @@ int ime_rerank(const char* prefix_utf8,
                float* out_scores);
 
 /*
+ * Predict up to max_preds next UTF-8 characters/words given prefix_utf8 context.
+ * Writes NUL-terminated UTF-8 strings sequentially into out_buf (capacity out_buf_cap),
+ * writes their log-probabilities into out_scores[0..n-1], and sets *out_count = n.
+ * Must perform zero heap allocations on the hot path.
+ * Backends that do not support next-word prediction set *out_count = 0 and return IME_RERANK_OK.
+ */
+int ime_predict_next(const char* prefix_utf8,
+                     int max_preds,
+                     char* out_buf,
+                     int out_buf_cap,
+                     float* out_scores,
+                     int* out_count);
+
+/*
  * Release resources held by the reranker backend. Idempotent.
  */
 void ime_rerank_free(void);

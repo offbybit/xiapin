@@ -76,15 +76,19 @@ type FuseStats struct {
 
 type workerReply struct {
 	scores []RerankScore
+	preds  []Prediction
 	err    error
 }
 
 type workerTask struct {
-	callID  uint64
-	ctx     context.Context
-	cancel  context.CancelFunc
-	req     RerankRequest
-	replyCh chan workerReply
+	callID    uint64
+	isPredict bool
+	ctx       context.Context
+	cancel    context.CancelFunc
+	req       RerankRequest
+	predPfx   string
+	maxPreds  int
+	replyCh   chan workerReply
 }
 
 // Closer is an optional interface implemented by backends that hold native/network resources.
@@ -122,6 +126,7 @@ type FuseReranker struct {
 	// Preallocated worker scratch buffers (accessed only by worker while inFlight)
 	workerCands  []RerankCandidate
 	workerScores []RerankScore
+	workerPreds  []Prediction
 
 	// Stats
 	totalCalls       uint64
@@ -138,7 +143,10 @@ type FuseReranker struct {
 	closeErr   error
 }
 
-var _ Reranker = (*FuseReranker)(nil)
+var (
+	_ Reranker          = (*FuseReranker)(nil)
+	_ NextWordPredictor = (*FuseReranker)(nil)
+)
 
 // NewFuseReranker creates a FuseReranker protecting inner with a single persistent worker.
 func NewFuseReranker(inner Reranker, cfg FuseConfig) *FuseReranker {
@@ -156,6 +164,7 @@ func NewFuseReranker(inner Reranker, cfg FuseConfig) *FuseReranker {
 		state:        FuseClosed,
 		workerCands:  make([]RerankCandidate, 0, 32),
 		workerScores: make([]RerankScore, 0, 32),
+		workerPreds:  make([]Prediction, 0, 32),
 		wakeCh:       make(chan struct{}, 1),
 		stopCh:       make(chan struct{}),
 		workerDone:   make(chan struct{}),
@@ -341,6 +350,120 @@ func (f *FuseReranker) handleTimeout(callID uint64, replyCh <-chan workerReply, 
 	return dst[:0], retErr
 }
 
+// PredictNext invokes the underlying NextWordPredictor (if supported) under the same
+// non-blocking timeout fuse and circuit breaker protection as Rerank.
+func (f *FuseReranker) PredictNext(ctx context.Context, prefix string, maxPreds int, dst []Prediction) ([]Prediction, error) {
+	if _, ok := f.inner.(NextWordPredictor); !ok {
+		return dst[:0], nil
+	}
+	if prefix == "" || maxPreds <= 0 {
+		return dst[:0], nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	f.mu.Lock()
+	if f.closed {
+		f.mu.Unlock()
+		return dst[:0], ErrClosed
+	}
+	if err := ctx.Err(); err != nil {
+		f.mu.Unlock()
+		return dst[:0], err
+	}
+	now := f.nowFn()
+	if f.state == FuseOpen {
+		if now.Before(f.openUntil) {
+			f.mu.Unlock()
+			return dst[:0], ErrCircuitOpen
+		}
+		f.state = FuseHalfOpen
+	}
+	if f.inFlight {
+		f.mu.Unlock()
+		return dst[:0], ErrBackendBusy
+	}
+
+	timeout := f.timeout
+	workerCtx, workerCancel := context.WithTimeout(ctx, timeout)
+	replyCh := make(chan workerReply, 1)
+
+	f.activeCallID++
+	callID := f.activeCallID
+	f.inFlight = true
+	f.activeCallTimedOut = false
+	f.activeCallerHandled = false
+	f.activeCancel = workerCancel
+	f.task = workerTask{
+		callID:    callID,
+		isPredict: true,
+		ctx:       workerCtx,
+		cancel:    workerCancel,
+		predPfx:   prefix,
+		maxPreds:  maxPreds,
+		replyCh:   replyCh,
+	}
+	f.mu.Unlock()
+
+	select {
+	case f.wakeCh <- struct{}{}:
+	default:
+	}
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
+	select {
+	case reply := <-replyCh:
+		if reply.err != nil {
+			return dst[:0], reply.err
+		}
+		dst = append(dst[:0], reply.preds...)
+		return dst, nil
+
+	case <-timer.C:
+		f.mu.Lock()
+		if f.activeCallID != callID || f.activeCallerHandled {
+			f.mu.Unlock()
+			reply := <-replyCh
+			if reply.err != nil {
+				return dst[:0], reply.err
+			}
+			dst = append(dst[:0], reply.preds...)
+			return dst, nil
+		}
+		f.activeCallTimedOut = true
+		f.activeCallerHandled = true
+		cancel := f.activeCancel
+		f.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		return dst[:0], ErrTimeout
+
+	case <-ctx.Done():
+		f.mu.Lock()
+		if f.activeCallID != callID || f.activeCallerHandled {
+			f.mu.Unlock()
+			reply := <-replyCh
+			if reply.err != nil {
+				return dst[:0], reply.err
+			}
+			dst = append(dst[:0], reply.preds...)
+			return dst, nil
+		}
+		f.activeCallTimedOut = true
+		f.activeCallerHandled = true
+		cancel := f.activeCancel
+		f.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		return dst[:0], ctx.Err()
+	}
+}
+
 func (f *FuseReranker) recordCompletionLocked(err error) {
 	if err == nil {
 		f.successCalls++
@@ -402,27 +525,55 @@ func (f *FuseReranker) workerLoop() {
 		}
 		task := f.task
 		scoresBuf := f.workerScores[:0]
+		predsBuf := f.workerPreds[:0]
 		f.mu.Unlock()
 
-		resScores, err := f.inner.Rerank(task.ctx, task.req, scoresBuf)
+		var (
+			resScores []RerankScore
+			resPreds  []Prediction
+			err       error
+		)
+		if task.isPredict {
+			if np, ok := f.inner.(NextWordPredictor); ok {
+				resPreds, err = np.PredictNext(task.ctx, task.predPfx, task.maxPreds, predsBuf)
+			}
+		} else {
+			resScores, err = f.inner.Rerank(task.ctx, task.req, scoresBuf)
+		}
 		task.cancel()
 
 		f.mu.Lock()
-		if cap(resScores) > cap(f.workerScores) {
-			f.workerScores = resScores[:0]
+		if task.isPredict {
+			if cap(resPreds) > cap(f.workerPreds) {
+				f.workerPreds = resPreds[:0]
+			} else {
+				f.workerPreds = f.workerPreds[:0]
+			}
 		} else {
-			f.workerScores = f.workerScores[:0]
+			if cap(resScores) > cap(f.workerScores) {
+				f.workerScores = resScores[:0]
+			} else {
+				f.workerScores = f.workerScores[:0]
+			}
 		}
 
 		var reply workerReply
 		lateOrTimedOut := f.activeCallTimedOut || (task.callID != f.activeCallID)
 		if !lateOrTimedOut {
-			if err == nil && len(resScores) > 0 {
-				reply.scores = make([]RerankScore, len(resScores))
-				copy(reply.scores, resScores)
+			if task.isPredict {
+				if err == nil && len(resPreds) > 0 {
+					reply.preds = make([]Prediction, len(resPreds))
+					copy(reply.preds, resPreds)
+				}
+				reply.err = err
+			} else {
+				if err == nil && len(resScores) > 0 {
+					reply.scores = make([]RerankScore, len(resScores))
+					copy(reply.scores, resScores)
+				}
+				reply.err = err
+				f.recordCompletionLocked(err)
 			}
-			reply.err = err
-			f.recordCompletionLocked(err)
 			f.activeCallerHandled = true
 		}
 

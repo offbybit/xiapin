@@ -601,6 +601,21 @@ func spp_engine_copy_raw_ascii(handle C.uint64_t, buf *C.char, bufCap C.int) C.i
 	return copyToCString(txt, buf, int(bufCap))
 }
 
+//export spp_engine_copy_aux_text
+func spp_engine_copy_aux_text(handle C.uint64_t, buf *C.char, bufCap C.int) C.int {
+	slot := getSlot(uint64(handle))
+	if slot == nil {
+		return -1
+	}
+	slot.mu.Lock()
+	txt := slot.lastAct.AuxText
+	if txt == "" {
+		txt = slot.lastAct.StatusMessage
+	}
+	slot.mu.Unlock()
+	return copyToCString(txt, buf, int(bufCap))
+}
+
 //export spp_engine_get_page_candidate_count
 func spp_engine_get_page_candidate_count(handle C.uint64_t) C.int {
 	slot := getSlot(uint64(handle))

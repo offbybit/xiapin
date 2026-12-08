@@ -91,6 +91,8 @@ type engineImpl struct {
 	candBufs   [2][]Candidate
 	metaBufs   [2][]decoder.CandidateMeta
 	activeBuf  int
+	predicting bool
+	predBuf    []reranker.Prediction
 
 	shiftPressedAlone bool
 	puncMap           map[byte][2]string
@@ -318,6 +320,7 @@ func NewEngine(cfg config.Config, deps EngineDeps) (Engine, error) {
 		rerankScores:     make([]reranker.RerankScore, 0, 32),
 		fusedScores:      make([]reranker.RerankScore, 0, 32),
 		candRank:         make([]int, 0, 32),
+		predBuf:          make([]reranker.Prediction, 0, 48),
 		dictBridge:       db,
 		userBridge:       ub,
 	}
@@ -524,12 +527,15 @@ func (e *engineImpl) processChineseModeLocked(nk normalizedKey) Action {
 			e.redecodeLocked()
 			return e.makeUpdateActionLocked()
 		}
+		if e.predicting {
+			e.clearPreeditLocked()
+		}
 		e.context.PopRune()
 		e.resetAutoPhrase()
 		return e.makeForwardActionLocked()
 
 	case keysymEscape:
-		if e.isComposing() {
+		if e.isComposing() || e.predicting {
 			e.clearPreeditLocked()
 			return e.makeUpdateActionLocked()
 		}
@@ -548,11 +554,17 @@ func (e *engineImpl) processChineseModeLocked(nk normalizedKey) Action {
 			e.clearPreeditLocked()
 			return e.makeCommitActionLocked(text)
 		}
+		if e.predicting {
+			e.clearPreeditLocked()
+		}
 		return e.makeForwardActionLocked()
 
 	case keysymLeft, keysymRight, keysymHome, keysymEnd:
 		if e.isComposing() {
 			return e.makeUpdateActionLocked()
+		}
+		if e.predicting {
+			e.clearPreeditLocked()
 		}
 		e.context.Clear()
 		e.resetAutoPhrase()
@@ -571,6 +583,12 @@ func (e *engineImpl) processChineseModeLocked(nk normalizedKey) Action {
 			}
 			return e.selectCandidateLocked(e.cursorInPage)
 		}
+		if e.predicting {
+			if e.cfg.Predict.CommitOnSpace && len(e.candidates) > 0 {
+				return e.selectCandidateLocked(e.cursorInPage)
+			}
+			e.clearPreeditLocked()
+		}
 		e.resetAutoPhrase()
 		if e.width == WidthFull {
 			e.context.AppendCommitted("\u3000")
@@ -580,8 +598,8 @@ func (e *engineImpl) processChineseModeLocked(nk normalizedKey) Action {
 		return e.makeForwardActionLocked()
 	}
 
-	// Page / Cursor navigation when composing
-	if e.isComposing() {
+	// Page / Cursor navigation when composing or showing AI predictions
+	if e.hasActiveCandidates() {
 		switch nk.keyval {
 		case keysymUp:
 			return e.cursorUpLocked()
@@ -604,8 +622,8 @@ func (e *engineImpl) processChineseModeLocked(nk normalizedKey) Action {
 		return e.makeForwardActionLocked()
 	}
 
-	// Candidate selection keys (e.g. '1'..'5') when composing
-	if e.isComposing() && nk.char != 0 && (nk.mods&ModShift) == 0 {
+	// Candidate selection keys (e.g. '1'..'7') when composing or showing AI predictions
+	if e.hasActiveCandidates() && nk.char != 0 && (nk.mods&ModShift) == 0 {
 		selLimit := e.pageSize
 		if selLimit > len(e.cfg.Keymap.SelectKeys) {
 			selLimit = len(e.cfg.Keymap.SelectKeys)
@@ -626,6 +644,9 @@ func (e *engineImpl) processChineseModeLocked(nk normalizedKey) Action {
 			e.redecodeLocked()
 			return e.makeUpdateActionLocked()
 		}
+		if e.predicting {
+			e.clearPreeditLocked()
+		}
 		return e.handlePrintableCharLocked(';')
 	}
 
@@ -640,11 +661,15 @@ func (e *engineImpl) processChineseModeLocked(nk normalizedKey) Action {
 			}
 			return e.makeUpdateActionLocked()
 		}
+		if e.predicting {
+			e.clearPreeditLocked()
+		}
 		return e.handlePrintableCharLocked('\'')
 	}
 
-	// Lowercase Shuangpin letter input 'a'..'z'
+	// Lowercase Shuangpin letter input 'a'..'z' (seamlessly replaces prediction mode)
 	if nk.char >= 'a' && nk.char <= 'z' && (nk.mods&ModShift) == 0 {
+		e.predicting = false
 		e.rawASCII += string(nk.char)
 		e.pageIndex = 0
 		e.cursorInPage = 0
@@ -654,6 +679,9 @@ func (e *engineImpl) processChineseModeLocked(nk normalizedKey) Action {
 
 	// Printable ASCII (uppercase letters, digits not composing, punctuation)
 	if nk.char >= 0x21 && nk.char <= 0x7E {
+		if e.predicting {
+			e.clearPreeditLocked()
+		}
 		return e.handlePrintableCharLocked(byte(nk.char))
 	}
 
@@ -739,7 +767,7 @@ func (e *engineImpl) SelectCandidate(index int) Action {
 
 func (e *engineImpl) selectCandidateLocked(index int) Action {
 	if index < 0 || index >= e.pageSize {
-		if e.isComposing() {
+		if e.hasActiveCandidates() {
 			return e.makeUpdateActionLocked()
 		}
 		return e.makeNoneActionLocked()
@@ -755,13 +783,25 @@ func (e *engineImpl) SelectAbsolute(index int) Action {
 }
 
 func (e *engineImpl) selectAbsoluteLocked(index int) Action {
-	if !e.isComposing() {
+	if !e.hasActiveCandidates() {
 		return e.makeNoneActionLocked()
 	}
 	if index < 0 || index >= len(e.candidates) {
 		return e.makeUpdateActionLocked()
 	}
 	cand := e.candidates[index]
+
+	// Selection from AI contextual prediction mode: commit text and keep refreshing predictions.
+	if e.predicting && !e.isComposing() {
+		e.context.AppendCommitted(cand.Text)
+		e.resetAutoPhrase()
+		e.clearPreeditLocked()
+		if e.shouldPredictLocked(cand.Text) {
+			e.populatePredictionsLocked()
+		}
+		return e.makeCommitActionLocked(cand.Text)
+	}
+
 	rawEnd := len(e.rawASCII)
 	if index < len(e.candMeta) && e.candMeta[index].RawEnd > 0 && e.candMeta[index].RawEnd <= len(e.rawASCII) {
 		rawEnd = e.candMeta[index].RawEnd
@@ -771,6 +811,9 @@ func (e *engineImpl) selectAbsoluteLocked(index int) Action {
 	rem := strings.TrimLeft(e.rawASCII[rawEnd:], "'")
 	if rem == "" {
 		e.clearPreeditLocked()
+		if e.shouldPredictLocked(cand.Text) {
+			e.populatePredictionsLocked()
+		}
 		return e.makeCommitActionLocked(cand.Text)
 	}
 	e.rawASCII = rem
@@ -788,7 +831,7 @@ func (e *engineImpl) PageUp() Action {
 }
 
 func (e *engineImpl) pageUpLocked() Action {
-	if !e.isComposing() || len(e.candidates) == 0 {
+	if !e.hasActiveCandidates() || len(e.candidates) == 0 {
 		return e.makeNoneActionLocked()
 	}
 	if e.pageIndex > 0 {
@@ -806,7 +849,7 @@ func (e *engineImpl) PageDown() Action {
 }
 
 func (e *engineImpl) pageDownLocked() Action {
-	if !e.isComposing() || len(e.candidates) == 0 {
+	if !e.hasActiveCandidates() || len(e.candidates) == 0 {
 		return e.makeNoneActionLocked()
 	}
 	maxPage := (len(e.candidates) - 1) / e.pageSize
@@ -825,7 +868,7 @@ func (e *engineImpl) CursorUp() Action {
 }
 
 func (e *engineImpl) cursorUpLocked() Action {
-	if !e.isComposing() || len(e.candidates) == 0 {
+	if !e.hasActiveCandidates() || len(e.candidates) == 0 {
 		return e.makeNoneActionLocked()
 	}
 	total := len(e.candidates)
@@ -846,7 +889,7 @@ func (e *engineImpl) CursorDown() Action {
 }
 
 func (e *engineImpl) cursorDownLocked() Action {
-	if !e.isComposing() || len(e.candidates) == 0 {
+	if !e.hasActiveCandidates() || len(e.candidates) == 0 {
 		return e.makeNoneActionLocked()
 	}
 	total := len(e.candidates)
@@ -979,8 +1022,8 @@ func (e *engineImpl) setModeLocked(mode InputMode) Action {
 	e.composeGen++
 	e.cancelPauseLocked()
 	var commitText string
-	if mode == ModeEnglish && e.isComposing() {
-		if e.cfg.Keymap.SendTextWhenSwitchEng {
+	if mode == ModeEnglish && (e.isComposing() || e.predicting) {
+		if e.isComposing() && e.cfg.Keymap.SendTextWhenSwitchEng {
 			commitText = e.rawASCII
 			e.context.AppendCommitted(commitText)
 		}
@@ -1292,6 +1335,180 @@ func (e *engineImpl) isComposing() bool {
 	return len(e.rawASCII) > 0
 }
 
+func (e *engineImpl) hasActiveCandidates() bool {
+	return len(e.rawASCII) > 0 || (e.predicting && len(e.candidates) > 0)
+}
+
+func (e *engineImpl) predictIcon() string {
+	if e.cfg.Predict.Icon != "" {
+		return e.cfg.Predict.Icon
+	}
+	return "✦"
+}
+
+func (e *engineImpl) shouldPredictLocked(committedText string) bool {
+	if !e.cfg.Predict.Enabled || e.mode != ModeChinese || e.activeReranker == nil {
+		return false
+	}
+	if _, ok := e.activeReranker.(reranker.NextWordPredictor); !ok {
+		return false
+	}
+	if committedText == "" {
+		return false
+	}
+	lastRune, _ := utf8.DecodeLastRuneInString(committedText)
+	switch lastRune {
+	case '。', '！', '？', '.', '!', '?', '\n', '\r', ' ':
+		return false
+	}
+	return true
+}
+
+func (e *engineImpl) populatePredictionsLocked() {
+	predictor, ok := e.activeReranker.(reranker.NextWordPredictor)
+	if !ok {
+		return
+	}
+	ctxPrefix := e.context.EffectivePrefix()
+	if ctxPrefix == "" {
+		return
+	}
+	timeoutMs := e.cfg.Reranker.TimeoutMs
+	if timeoutMs <= 0 {
+		timeoutMs = 25
+	}
+	ctx, cancel := stdctx.WithTimeout(stdctx.Background(), time.Duration(timeoutMs)*time.Millisecond)
+	defer cancel()
+
+	preds, err := predictor.PredictNext(ctx, ctxPrefix, 36, e.predBuf[:0])
+	if err != nil || len(preds) == 0 {
+		return
+	}
+	e.predBuf = preds
+
+	maxCands := e.cfg.Predict.MaxCandidates
+	if maxCands <= 0 {
+		maxCands = e.pageSize * 2
+	}
+
+	// Build 1-char logP map so we can compute exact conditional log P(c1 | ctx, c0) for 2-char predictions.
+	charLogP := make(map[string]float64, 16)
+	for _, p := range preds {
+		if utf8.RuneCountInString(p.Text) == 1 {
+			if prev, exists := charLogP[p.Text]; !exists || p.Score > prev {
+				charLogP[p.Text] = p.Score
+			}
+		}
+	}
+
+	type scoredPred struct {
+		text  string
+		score float64
+		raw   float64
+		wid   uint32
+		rlen  uint8
+	}
+	suppressedSingle := make(map[string]bool, 12)
+	pool := make([]scoredPred, 0, len(preds))
+
+	for _, p := range preds {
+		rlen := utf8.RuneCountInString(p.Text)
+		if rlen == 2 {
+			// Validate 2-char prediction against dictionary so we never emit broken cross-word fragments.
+			var wid uint32
+			if e.deps.Dict != nil {
+				id, found := e.deps.Dict.LookupWordID(p.Text)
+				if !found {
+					continue
+				}
+				wid = id
+			}
+			_, sz := utf8.DecodeRuneInString(p.Text)
+			firstChar := p.Text[:sz]
+			c0LP, hasC0 := charLogP[firstChar]
+			condLP := p.Score - c0LP
+			if hasC0 && condLP < -2.2 {
+				continue
+			}
+			// If P(c1 | ctx, c0) > ~64% (condLP > -0.45), suppress the incomplete half-word c0 (e.g. 意 -> 意思, 喜 -> 喜欢).
+			if hasC0 && condLP > -0.45 {
+				suppressedSingle[firstChar] = true
+			}
+			pool = append(pool, scoredPred{
+				text:  p.Text,
+				score: p.Score + 0.35, // mild boost so complete 2-char words rank cleanly at top
+				raw:   p.Score,
+				wid:   wid,
+				rlen:  2,
+			})
+		}
+	}
+	for _, p := range preds {
+		if utf8.RuneCountInString(p.Text) != 1 {
+			continue
+		}
+		if suppressedSingle[p.Text] {
+			continue
+		}
+		var wid uint32
+		if e.deps.Dict != nil {
+			if id, found := e.deps.Dict.LookupWordID(p.Text); found {
+				wid = id
+			}
+		}
+		pool = append(pool, scoredPred{
+			text:  p.Text,
+			score: p.Score,
+			raw:   p.Score,
+			wid:   wid,
+			rlen:  1,
+		})
+	}
+
+	slices.SortStableFunc(pool, func(a, b scoredPred) int {
+		if a.score > b.score {
+			return -1
+		}
+		if a.score < b.score {
+			return 1
+		}
+		return 0
+	})
+
+	e.activeBuf = 1 - e.activeBuf
+	cands := e.candBufs[e.activeBuf][:0]
+	meta := e.metaBufs[e.activeBuf][:0]
+	seen := make(map[string]bool, maxCands)
+	for _, sp := range pool {
+		if seen[sp.text] {
+			continue
+		}
+		seen[sp.text] = true
+		cands = append(cands, Candidate{
+			Text:   sp.text,
+			WordID: sp.wid,
+			Length: sp.rlen,
+			Source: SourcePredict,
+			Score:  sp.score,
+			Breakdown: ScoreBreakdown{
+				RerankScore: sp.raw,
+				TotalScore:  sp.score,
+			},
+		})
+		meta = append(meta, decoder.CandidateMeta{RawEnd: 0})
+		if len(cands) >= maxCands {
+			break
+		}
+	}
+	e.candBufs[e.activeBuf] = cands
+	e.metaBufs[e.activeBuf] = meta
+	e.candidates = cands
+	e.candMeta = meta
+	e.pageIndex = 0
+	e.cursorInPage = 0
+	e.predicting = len(cands) > 0
+}
+
 func (e *engineImpl) cancelPauseLocked() {
 	if e.hasPauseScheduled && e.pauseScheduler != nil {
 		e.pauseScheduler.Cancel()
@@ -1302,6 +1519,7 @@ func (e *engineImpl) cancelPauseLocked() {
 func (e *engineImpl) clearPreeditLocked() {
 	e.composeGen++
 	e.cancelPauseLocked()
+	e.predicting = false
 	e.rawASCII = ""
 	e.display = ""
 	e.segments = e.segments[:0]
@@ -1695,6 +1913,10 @@ func (e *engineImpl) currentPreeditLocked() Preedit {
 }
 
 func (e *engineImpl) makeNoneActionLocked() Action {
+	var aux string
+	if e.predicting && len(e.candidates) > 0 {
+		aux = e.predictIcon()
+	}
 	return Action{
 		Type:            ActionNone,
 		Handled:         false,
@@ -1707,6 +1929,7 @@ func (e *engineImpl) makeNoneActionLocked() Action {
 		Mode:            e.mode,
 		Width:           e.width,
 		Punc:            e.punc,
+		AuxText:         aux,
 		ComposeGen:      e.composeGen,
 	}
 }

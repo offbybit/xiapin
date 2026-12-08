@@ -101,6 +101,13 @@ type RerankerConfig struct {
 	CooldownMs   int                 `json:"cooldown_ms"`    // default 2000 (circuit breaker open cooldown ms)
 }
 
+type PredictConfig struct {
+	Enabled       bool   `json:"enabled"`         // default false; show AI next-word candidates after commit
+	MaxCandidates int    `json:"max_candidates"`  // default 14 (2 pages of 7)
+	CommitOnSpace bool   `json:"commit_on_space"` // default true (Space commits highlighted prediction; Esc closes popup)
+	Icon          string `json:"icon"`            // default "✦" (compact 1-glyph indicator, smaller than tray icon)
+}
+
 type PathsConfig struct {
 	DictPath   string `json:"dict_path"`
 	UserDBPath string `json:"userdb_path"`
@@ -114,6 +121,7 @@ type Config struct {
 	Decoder  DecoderConfig   `json:"decoder"`
 	Context  ContextConfig   `json:"context"`
 	Reranker RerankerConfig  `json:"reranker"`
+	Predict  PredictConfig   `json:"predict"`
 	Paths    PathsConfig     `json:"paths"`
 	Debug    bool            `json:"debug"`
 }
@@ -520,6 +528,12 @@ func DefaultConfig() Config {
 			MaxFailures:  3,
 			CooldownMs:   2000,
 		},
+		Predict: PredictConfig{
+			Enabled:       false,
+			MaxCandidates: 14,
+			CommitOnSpace: true,
+			Icon:          "✦",
+		},
 		Paths: PathsConfig{
 			DictPath:   filepath.Join(home, ".local", "share", "shuangpin", "shuangpin.dict"),
 			UserDBPath: filepath.Join(home, ".local", "share", "shuangpin"),
@@ -639,6 +653,15 @@ func LoadConfig(path string) (Config, error) {
 	}
 	cfg.Reranker.ModelPath = expandHome(cfg.Reranker.ModelPath)
 	cfg.Reranker.UDSSocket = expandHome(cfg.Reranker.UDSSocket)
+
+	if cfg.Predict.MaxCandidates <= 0 {
+		cfg.Predict.MaxCandidates = 14
+	} else if cfg.Predict.MaxCandidates > 32 {
+		cfg.Predict.MaxCandidates = 32
+	}
+	if cfg.Predict.Icon == "" {
+		cfg.Predict.Icon = "✦"
+	}
 
 	return cfg, nil
 }

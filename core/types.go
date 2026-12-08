@@ -68,6 +68,7 @@ const (
 	SourceUser
 	SourceSentence
 	SourcePrefix
+	SourcePredict
 )
 
 type Candidate struct {

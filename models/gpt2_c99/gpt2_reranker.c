@@ -79,6 +79,7 @@ typedef struct {
     uint32_t char_map_count;
 
     const char_map_entry* char_map;
+    uint32_t* id_to_cp; /* [vocab_size] reverse lookup for next-word prediction */
     q8_mat wte;
     const float* wpe;
     gpt2_layer* layers;
@@ -995,6 +996,7 @@ static int parse_q8_mat(const uint8_t* base, size_t fsize, size_t* off, uint32_t
 }
 
 static void free_state_locked(void) {
+    if (g_st.id_to_cp) { free(g_st.id_to_cp); g_st.id_to_cp = NULL; }
     if (g_st.xq_buf) { free(g_st.xq_buf); g_st.xq_buf = NULL; }
     if (g_st.scratch_buf) { free(g_st.scratch_buf); g_st.scratch_buf = NULL; }
     if (g_st.kv_k) { free(g_st.kv_k); g_st.kv_k = NULL; }
@@ -1182,6 +1184,19 @@ int ime_rerank_init(const char* model_path) {
         return IME_RERANK_ERR_INTERNAL;
     }
 
+    g_st.id_to_cp = (uint32_t*)calloc(V, sizeof(uint32_t));
+    if (!g_st.id_to_cp) {
+        free_state_locked();
+        pthread_mutex_unlock(&g_mu);
+        return IME_RERANK_ERR_INTERNAL;
+    }
+    for (uint32_t i = 0; i < g_st.char_map_count; i++) {
+        uint32_t id = g_st.char_map[i].id;
+        if (id < V && g_st.id_to_cp[id] == 0u) {
+            g_st.id_to_cp[id] = g_st.char_map[i].cp;
+        }
+    }
+
     g_st.initialized = 1;
     g_st.cached_len = 0;
     g_st.cached_lse0_valid = 0;
@@ -1193,6 +1208,407 @@ int ime_rerank_init(const char* model_path) {
 
     pthread_mutex_unlock(&g_mu);
     return IME_RERANK_OK;
+}
+
+static inline int is_cjk_hanzi(uint32_t cp) {
+    return (cp >= 0x4E00u && cp <= 0x9FFFu);
+}
+
+static inline int encode_utf8(uint32_t cp, char* dst) {
+    if (cp < 0x80u) {
+        dst[0] = (char)cp;
+        return 1;
+    }
+    if (cp < 0x800u) {
+        dst[0] = (char)(0xC0u | (cp >> 6));
+        dst[1] = (char)(0x80u | (cp & 0x3Fu));
+        return 2;
+    }
+    if (cp < 0x10000u) {
+        dst[0] = (char)(0xE0u | (cp >> 12));
+        dst[1] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+        dst[2] = (char)(0x80u | (cp & 0x3Fu));
+        return 3;
+    }
+    dst[0] = (char)(0xF0u | (cp >> 18));
+    dst[1] = (char)(0x80u | ((cp >> 12) & 0x3Fu));
+    dst[2] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+    dst[3] = (char)(0x80u | (cp & 0x3Fu));
+    return 4;
+}
+
+/* Update persistent incremental KV-Cache for prefix_utf8. Returns >0 if non-empty context updated, 0 if empty. */
+static int update_prefix_cache_locked(const char* prefix_utf8) {
+    if (prefix_utf8 == NULL || prefix_utf8[0] == '\0') {
+        return 0;
+    }
+    uint32_t ctx_ring[MAX_CTX_CHARS];
+    uint32_t ctx_total = 0;
+    const char* p = prefix_utf8;
+    while (*p != '\0') {
+        uint32_t cp = next_utf8_cp(&p);
+        if (cp == 0 || cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r') continue;
+        ctx_ring[ctx_total % MAX_CTX_CHARS] = lookup_char_id(&g_st, cp);
+        ctx_total++;
+    }
+    if (ctx_total == 0) {
+        return 0;
+    }
+
+    uint32_t cur_ids[MAX_PREFIX_TOKS];
+    cur_ids[0] = g_st.bos_id;
+    uint32_t ctx_len = ctx_total < MAX_CTX_CHARS ? ctx_total : MAX_CTX_CHARS;
+    uint32_t start_idx = ctx_total > MAX_CTX_CHARS ? (ctx_total - MAX_CTX_CHARS) : 0;
+    for (uint32_t i = 0; i < ctx_len; i++) {
+        cur_ids[1u + i] = ctx_ring[(start_idx + i) % MAX_CTX_CHARS];
+    }
+    uint32_t cur_len = 1u + ctx_len;
+
+    uint32_t lcp = 0;
+    uint32_t min_l = cur_len < g_st.cached_len ? cur_len : g_st.cached_len;
+    while (lcp < min_l && cur_ids[lcp] == g_st.cached_ids[lcp]) {
+        lcp++;
+    }
+    if (lcp < cur_len) {
+        uint32_t pos = lcp;
+        while (pos < cur_len) {
+            uint32_t chunk = cur_len - pos;
+            if (chunk > MAX_BATCH) chunk = MAX_BATCH;
+            forward_prefix_chunk(&g_st, cur_ids + pos, chunk, pos);
+            pos += chunk;
+        }
+        memcpy(g_st.cached_ids, cur_ids, (size_t)cur_len * sizeof(uint32_t));
+        g_st.cached_len = cur_len;
+        g_st.cached_lse0_valid = 0;
+    } else if (cur_len < g_st.cached_len) {
+        uint32_t last_pos = cur_len - 1u;
+        forward_prefix_chunk(&g_st, cur_ids + last_pos, 1u, last_pos);
+        g_st.cached_len = cur_len;
+        g_st.cached_lse0_valid = 0;
+    }
+    return 1;
+}
+
+typedef struct {
+    uint32_t vid;
+    float logit;
+} top_tok_t;
+
+static inline void insert_top_tok(top_tok_t* arr, int cap, uint32_t vid, float logit) {
+    if (logit <= arr[cap - 1].logit) return;
+    int pos = cap - 1;
+    while (pos > 0 && logit > arr[pos - 1].logit) {
+        arr[pos] = arr[pos - 1];
+        pos--;
+    }
+    arr[pos].vid = vid;
+    arr[pos].logit = logit;
+}
+
+typedef struct {
+    uint32_t cp0;
+    uint32_t cp1; /* 0 for 1-char prediction */
+    float score;  /* lp0 for 1-char, lp0+lp1 for 2-char */
+} pred_item_t;
+
+int ime_predict_next(const char* prefix_utf8,
+                     int max_preds,
+                     char* out_buf,
+                     int out_buf_cap,
+                     float* out_scores,
+                     int* out_count) {
+    if (out_count == NULL) return IME_RERANK_ERR_INVALID;
+    *out_count = 0;
+    if (max_preds <= 0) return IME_RERANK_OK;
+    if (out_buf == NULL || out_buf_cap <= 0 || out_scores == NULL) return IME_RERANK_ERR_INVALID;
+
+    pthread_mutex_lock(&g_mu);
+    if (!g_st.initialized) {
+        pthread_mutex_unlock(&g_mu);
+        return IME_RERANK_ERR_UNINIT;
+    }
+    if (!update_prefix_cache_locked(prefix_utf8)) {
+        pthread_mutex_unlock(&g_mu);
+        return IME_RERANK_OK;
+    }
+
+    const uint32_t V = g_st.vocab_size;
+    const uint32_t H = g_st.hidden_size;
+    const float* scales = g_st.wte.scales;
+    const int8_t* wdata = g_st.wte.data;
+    const uint32_t* id_to_cp = g_st.id_to_cp;
+
+    /* Pass 1: single parallel INT8 scan over wte -> lse0 + Top-12 CJK first chars */
+    #define PRED_TOP0 12
+    #define PRED_TOP1 4
+    int8_t* hq = g_st.xq_buf;
+    float* hsc = g_st.xq_scales;
+    quantize_f32_to_i8_vec(g_st.cached_last_h, hq, &hsc[0], H);
+
+    float t_max0[GPT2_OMP_THREADS];
+    double t_sum0[GPT2_OMP_THREADS];
+    top_tok_t t_top0[GPT2_OMP_THREADS][PRED_TOP0];
+    for (int t = 0; t < GPT2_OMP_THREADS; t++) {
+        t_max0[t] = -1e30f;
+        t_sum0[t] = 0.0;
+        for (int k = 0; k < PRED_TOP0; k++) {
+            t_top0[t][k].vid = 0;
+            t_top0[t][k].logit = -1e30f;
+        }
+    }
+
+    #pragma omp parallel num_threads(GPT2_OMP_THREADS)
+    {
+        int tid = 0, nthreads = 1;
+#if defined(_OPENMP)
+        tid = omp_get_thread_num();
+        nthreads = omp_get_num_threads();
+#endif
+        uint32_t chunk = (V + (uint32_t)nthreads - 1u) / (uint32_t)nthreads;
+        uint32_t v_start = (uint32_t)tid * chunk;
+        uint32_t v_end = v_start + chunk;
+        if (v_end > V) v_end = V;
+
+        float lmax = -1e30f;
+        float lsum = 0.0f;
+        top_tok_t ltop[PRED_TOP0];
+        for (int k = 0; k < PRED_TOP0; k++) { ltop[k].vid = 0; ltop[k].logit = -1e30f; }
+
+        const float s0 = hsc[0];
+        for (uint32_t v = v_start; v < v_end; v++) {
+            const int8_t* wv = wdata + (size_t)v * H;
+            float logit = (scales[v] * s0) * (float)dot_i8_i8(hq, wv, H);
+            float diff = logit - lmax;
+            if (diff > 0.0f) {
+                lsum = (diff < 16.0f) ? (lsum * expf(-diff) + 1.0f) : 1.0f;
+                lmax = logit;
+            } else if (diff > -14.0f) {
+                lsum += expf(diff);
+            }
+            if (is_cjk_hanzi(id_to_cp[v]) && logit > ltop[PRED_TOP0 - 1].logit) {
+                insert_top_tok(ltop, PRED_TOP0, v, logit);
+            }
+        }
+        t_max0[tid] = lmax;
+        t_sum0[tid] = (double)lsum;
+        memcpy(t_top0[tid], ltop, sizeof(ltop));
+    }
+
+    float gm0 = -1e30f;
+    for (int t = 0; t < GPT2_OMP_THREADS; t++) {
+        if (t_max0[t] > gm0) gm0 = t_max0[t];
+    }
+    double gs0 = 0.0;
+    top_tok_t top0[PRED_TOP0];
+    for (int k = 0; k < PRED_TOP0; k++) { top0[k].vid = 0; top0[k].logit = -1e30f; }
+    for (int t = 0; t < GPT2_OMP_THREADS; t++) {
+        if (t_sum0[t] > 0.0) {
+            gs0 += t_sum0[t] * exp((double)(t_max0[t] - gm0));
+        }
+        for (int k = 0; k < PRED_TOP0; k++) {
+            if (t_top0[t][k].logit > -1e20f) {
+                insert_top_tok(top0, PRED_TOP0, t_top0[t][k].vid, t_top0[t][k].logit);
+            }
+        }
+    }
+    float lse0 = gm0 + (float)log(gs0);
+    g_st.cached_lse0 = lse0;
+    g_st.cached_lse0_valid = 1;
+
+    int num_top0 = 0;
+    for (int k = 0; k < PRED_TOP0; k++) {
+        if (top0[k].logit > -1e20f && is_cjk_hanzi(id_to_cp[top0[k].vid])) {
+            num_top0++;
+        }
+    }
+    if (num_top0 == 0) {
+        pthread_mutex_unlock(&g_mu);
+        return IME_RERANK_OK;
+    }
+
+    /* Pass 2: 6-branch 2nd-char expansion (single batched forward + single wte pass) */
+    uint32_t B = (uint32_t)(num_top0 < MAX_BRANCHES ? num_top0 : MAX_BRANCHES);
+    uint32_t branch_tids[MAX_BRANCHES];
+    for (uint32_t b = 0; b < B; b++) {
+        branch_tids[b] = top0[b].vid;
+    }
+    forward_branches(&g_st, branch_tids, B, g_st.cached_len);
+
+    for (uint32_t b = 0; b < B; b++) {
+        quantize_f32_to_i8_vec(g_st.branch_h + (size_t)b * H, hq + (size_t)b * H, &hsc[b], H);
+    }
+
+    float t_max1[GPT2_OMP_THREADS][MAX_BRANCHES];
+    double t_sum1[GPT2_OMP_THREADS][MAX_BRANCHES];
+    top_tok_t t_top1[GPT2_OMP_THREADS][MAX_BRANCHES][PRED_TOP1];
+    for (int t = 0; t < GPT2_OMP_THREADS; t++) {
+        for (uint32_t b = 0; b < B; b++) {
+            t_max1[t][b] = -1e30f;
+            t_sum1[t][b] = 0.0;
+            for (int k = 0; k < PRED_TOP1; k++) {
+                t_top1[t][b][k].vid = 0;
+                t_top1[t][b][k].logit = -1e30f;
+            }
+        }
+    }
+
+    #pragma omp parallel num_threads(GPT2_OMP_THREADS)
+    {
+        int tid = 0, nthreads = 1;
+#if defined(_OPENMP)
+        tid = omp_get_thread_num();
+        nthreads = omp_get_num_threads();
+#endif
+        uint32_t chunk = (V + (uint32_t)nthreads - 1u) / (uint32_t)nthreads;
+        uint32_t v_start = (uint32_t)tid * chunk;
+        uint32_t v_end = v_start + chunk;
+        if (v_end > V) v_end = V;
+
+        float lmax[MAX_BRANCHES];
+        float lsum[MAX_BRANCHES];
+        top_tok_t ltop[MAX_BRANCHES][PRED_TOP1];
+        for (uint32_t b = 0; b < B; b++) {
+            lmax[b] = -1e30f;
+            lsum[b] = 0.0f;
+            for (int k = 0; k < PRED_TOP1; k++) { ltop[b][k].vid = 0; ltop[b][k].logit = -1e30f; }
+        }
+
+        for (uint32_t v = v_start; v < v_end; v++) {
+            const int8_t* wv = wdata + (size_t)v * H;
+            const float sc = scales[v];
+            const int is_han = is_cjk_hanzi(id_to_cp[v]);
+            float logits[MAX_BRANCHES];
+
+            uint32_t b = 0;
+            for (; b + 4u <= B; b += 4u) {
+                int32_t s0, s1, s2, s3;
+                dot_i8_i8_x4(wv,
+                             hq + (size_t)(b + 0u) * H,
+                             hq + (size_t)(b + 1u) * H,
+                             hq + (size_t)(b + 2u) * H,
+                             hq + (size_t)(b + 3u) * H,
+                             H, &s0, &s1, &s2, &s3);
+                logits[b + 0u] = (sc * hsc[b + 0u]) * (float)s0;
+                logits[b + 1u] = (sc * hsc[b + 1u]) * (float)s1;
+                logits[b + 2u] = (sc * hsc[b + 2u]) * (float)s2;
+                logits[b + 3u] = (sc * hsc[b + 3u]) * (float)s3;
+            }
+            for (; b + 2u <= B; b += 2u) {
+                int32_t s0, s1;
+                dot_i8_i8_x2(wv,
+                             hq + (size_t)(b + 0u) * H,
+                             hq + (size_t)(b + 1u) * H,
+                             H, &s0, &s1);
+                logits[b + 0u] = (sc * hsc[b + 0u]) * (float)s0;
+                logits[b + 1u] = (sc * hsc[b + 1u]) * (float)s1;
+            }
+            for (; b < B; b++) {
+                int32_t s0 = dot_i8_i8(hq + (size_t)b * H, wv, H);
+                logits[b] = (sc * hsc[b]) * (float)s0;
+            }
+
+            for (uint32_t k = 0; k < B; k++) {
+                float logit = logits[k];
+                float diff = logit - lmax[k];
+                if (diff > 0.0f) {
+                    lsum[k] = (diff < 16.0f) ? (lsum[k] * expf(-diff) + 1.0f) : 1.0f;
+                    lmax[k] = logit;
+                } else if (diff > -14.0f) {
+                    lsum[k] += expf(diff);
+                }
+                if (is_han && logit > ltop[k][PRED_TOP1 - 1].logit) {
+                    insert_top_tok(ltop[k], PRED_TOP1, v, logit);
+                }
+            }
+        }
+        for (uint32_t b = 0; b < B; b++) {
+            t_max1[tid][b] = lmax[b];
+            t_sum1[tid][b] = (double)lsum[b];
+            memcpy(t_top1[tid][b], ltop[b], sizeof(ltop[b]));
+        }
+    }
+
+    pred_item_t items[PRED_TOP0 + MAX_BRANCHES * PRED_TOP1];
+    int nitems = 0;
+
+    /* Add 1-char candidates with exact lp0 = log P(c0 | prefix) */
+    for (int k = 0; k < num_top0; k++) {
+        uint32_t cp0 = id_to_cp[top0[k].vid];
+        if (!is_cjk_hanzi(cp0)) continue;
+        items[nitems].cp0 = cp0;
+        items[nitems].cp1 = 0;
+        items[nitems].score = top0[k].logit - lse0;
+        nitems++;
+    }
+
+    /* Add 2-char candidates with exact lp0 + lp1 = log P(c0, c1 | prefix) */
+    for (uint32_t b = 0; b < B; b++) {
+        float gm = -1e30f;
+        for (int t = 0; t < GPT2_OMP_THREADS; t++) {
+            if (t_max1[t][b] > gm) gm = t_max1[t][b];
+        }
+        double gs = 0.0;
+        top_tok_t top1[PRED_TOP1];
+        for (int k = 0; k < PRED_TOP1; k++) { top1[k].vid = 0; top1[k].logit = -1e30f; }
+        for (int t = 0; t < GPT2_OMP_THREADS; t++) {
+            if (t_sum1[t][b] > 0.0) {
+                gs += t_sum1[t][b] * exp((double)(t_max1[t][b] - gm));
+            }
+            for (int k = 0; k < PRED_TOP1; k++) {
+                if (t_top1[t][b][k].logit > -1e20f) {
+                    insert_top_tok(top1, PRED_TOP1, t_top1[t][b][k].vid, t_top1[t][b][k].logit);
+                }
+            }
+        }
+        float lse1 = gm + (float)log(gs);
+        float lp0 = top0[b].logit - lse0;
+        uint32_t cp0 = id_to_cp[top0[b].vid];
+        for (int k = 0; k < PRED_TOP1; k++) {
+            if (top1[k].logit <= -1e20f) continue;
+            uint32_t cp1 = id_to_cp[top1[k].vid];
+            if (!is_cjk_hanzi(cp1)) continue;
+            float lp1 = top1[k].logit - lse1;
+            items[nitems].cp0 = cp0;
+            items[nitems].cp1 = cp1;
+            items[nitems].score = lp0 + lp1;
+            nitems++;
+        }
+    }
+
+    /* Insertion sort descending by score */
+    for (int i = 1; i < nitems; i++) {
+        pred_item_t cur = items[i];
+        int j = i - 1;
+        while (j >= 0 && items[j].score < cur.score) {
+            items[j + 1] = items[j];
+            j--;
+        }
+        items[j + 1] = cur;
+    }
+
+    int written = 0;
+    int boff = 0;
+    for (int i = 0; i < nitems && written < max_preds; i++) {
+        char tmp[10];
+        int len = encode_utf8(items[i].cp0, tmp);
+        if (items[i].cp1 != 0) {
+            len += encode_utf8(items[i].cp1, tmp + len);
+        }
+        if (boff + len + 1 > out_buf_cap) {
+            break;
+        }
+        memcpy(out_buf + boff, tmp, (size_t)len);
+        out_buf[boff + len] = '\0';
+        boff += len + 1;
+        out_scores[written] = items[i].score;
+        written++;
+    }
+    *out_count = written;
+
+    pthread_mutex_unlock(&g_mu);
+    return IME_RERANK_OK;
+    #undef PRED_TOP0
+    #undef PRED_TOP1
 }
 
 int ime_rerank(const char* prefix_utf8,
@@ -1211,59 +1627,9 @@ int ime_rerank(const char* prefix_utf8,
         return IME_RERANK_ERR_UNINIT;
     }
 
-    if (prefix_utf8 == NULL || prefix_utf8[0] == '\0') {
+    if (!update_prefix_cache_locked(prefix_utf8)) {
         pthread_mutex_unlock(&g_mu);
         return IME_RERANK_OK;
-    }
-
-    /* Extract last MAX_CTX_CHARS non-whitespace codepoints into ring buffer */
-    uint32_t ctx_ring[MAX_CTX_CHARS];
-    uint32_t ctx_total = 0;
-    const char* p = prefix_utf8;
-    while (*p != '\0') {
-        uint32_t cp = next_utf8_cp(&p);
-        if (cp == 0 || cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r') continue;
-        ctx_ring[ctx_total % MAX_CTX_CHARS] = lookup_char_id(&g_st, cp);
-        ctx_total++;
-    }
-    if (ctx_total == 0) {
-        pthread_mutex_unlock(&g_mu);
-        return IME_RERANK_OK;
-    }
-
-    uint32_t cur_ids[MAX_PREFIX_TOKS];
-    cur_ids[0] = g_st.bos_id;
-    uint32_t ctx_len = ctx_total < MAX_CTX_CHARS ? ctx_total : MAX_CTX_CHARS;
-    uint32_t start_idx = ctx_total > MAX_CTX_CHARS ? (ctx_total - MAX_CTX_CHARS) : 0;
-    for (uint32_t i = 0; i < ctx_len; i++) {
-        cur_ids[1u + i] = ctx_ring[(start_idx + i) % MAX_CTX_CHARS];
-    }
-    uint32_t cur_len = 1u + ctx_len;
-
-    /* Incremental longest-common-prefix KV-Cache reuse */
-    uint32_t lcp = 0;
-    uint32_t min_l = cur_len < g_st.cached_len ? cur_len : g_st.cached_len;
-    while (lcp < min_l && cur_ids[lcp] == g_st.cached_ids[lcp]) {
-        lcp++;
-    }
-    if (lcp < cur_len) {
-        /* Process newly added suffix in chunks of up to MAX_BATCH */
-        uint32_t pos = lcp;
-        while (pos < cur_len) {
-            uint32_t chunk = cur_len - pos;
-            if (chunk > MAX_BATCH) chunk = MAX_BATCH;
-            forward_prefix_chunk(&g_st, cur_ids + pos, chunk, pos);
-            pos += chunk;
-        }
-        memcpy(g_st.cached_ids, cur_ids, (size_t)cur_len * sizeof(uint32_t));
-        g_st.cached_len = cur_len;
-        g_st.cached_lse0_valid = 0;
-    } else if (cur_len < g_st.cached_len) {
-        /* Prefix shrank (e.g. backspace); recompute last token to refresh cached_last_h */
-        uint32_t last_pos = cur_len - 1u;
-        forward_prefix_chunk(&g_st, cur_ids + last_pos, 1u, last_pos);
-        g_st.cached_len = cur_len;
-        g_st.cached_lse0_valid = 0;
     }
 
     /* Tokenize candidates and find primary length group (matches candidates[0]) */

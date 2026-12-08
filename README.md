@@ -186,12 +186,18 @@ install -Dm755 bin/libxiapin.so ~/.local/lib/libxiapin.so && fcitx5 -r
     "model_path": "~/.local/share/shuangpin/gpt2_distil_zh_q8.bin",
     "max_failures": 3,
     "cooldown_ms": 2000
+  },
+  "predict": {
+    "enabled": true,
+    "max_candidates": 14,
+    "commit_on_space": true,
+    "icon": "✦"
   }
 }
 ```
 
 - **可选双拼方案**：`ms`（微软）、`ziranma`（自然码）、`xiaohe`（小鹤）、`ziguang`（紫光）、`abc`（智能 ABC）、`zwzx`（中文之星）、`pyjj`（拼音加加）。
-- **常用快捷键**：左 `Shift` 单击或 `Ctrl+Space` 切中/英，`-` / `=` 翻页，`Ctrl+Delete` 删除当前选中用户词条。
+- **常用快捷键**：左 `Shift` 单击或 `Ctrl+Space` 切中/英，`-` / `=` 翻页，`Ctrl+Delete` 删除当前选中用户词条；开启 `predict` 后，上屏字词会保持候选浮窗（带迷你 `✦` 标记）实时联想下一词，沿用现有选词/翻页快捷键，`Esc` 关闭浮窗，继续输入字母无缝切回双拼。
 
 ---
 

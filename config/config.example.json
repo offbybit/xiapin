@@ -16,5 +16,11 @@
     "model_path": "~/.local/share/shuangpin/gpt2_distil_zh_q8.bin",
     "max_failures": 3,
     "cooldown_ms": 2000
+  },
+  "predict": {
+    "enabled": true,
+    "max_candidates": 14,
+    "commit_on_space": true,
+    "icon": "✦"
   }
 }

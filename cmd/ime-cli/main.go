@@ -63,6 +63,8 @@ func sourceName(s core.CandidateSource) string {
 		return "sentence"
 	case core.SourcePrefix:
 		return "prefix"
+	case core.SourcePredict:
+		return "predict"
 	default:
 		return fmt.Sprintf("unknown(%d)", s)
 	}

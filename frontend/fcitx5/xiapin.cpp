@@ -131,13 +131,14 @@ void XiaPinState::applyAction(int action) {
     if (!ic_) {
         return;
     }
+    bool activeUI = spp_engine_is_composing(handle_) || (spp_engine_get_page_candidate_count(handle_) > 0);
     if (action == SPP_ACTION_COMMIT) {
         char commitBuf[1024];
         int clen = spp_engine_copy_commit_text(handle_, commitBuf, static_cast<int>(sizeof(commitBuf)));
         if (clen > 0) {
             ic_->commitString(std::string(commitBuf, static_cast<size_t>(clen)));
         }
-        if (spp_engine_is_composing(handle_)) {
+        if (activeUI) {
             updateUI();
         } else {
             clearUI();
@@ -145,7 +146,15 @@ void XiaPinState::applyAction(int action) {
         return;
     }
     if (action == SPP_ACTION_UPDATE) {
-        updateUI();
+        if (activeUI) {
+            updateUI();
+        } else {
+            clearUI();
+        }
+        return;
+    }
+    if (action == SPP_ACTION_FORWARD && !activeUI) {
+        clearUI();
     }
 }
 
@@ -167,6 +176,7 @@ void XiaPinState::updateUI() {
 
     char preedit[512];
     int plen = spp_engine_copy_preedit(handle_, preedit, static_cast<int>(sizeof(preedit)));
+    int count = spp_engine_get_page_candidate_count(handle_);
     if (plen > 0) {
         fcitx::Text preText(std::string(preedit, static_cast<size_t>(plen)), fcitx::TextFormatFlag::Underline);
         preText.setCursor(plen);
@@ -175,9 +185,14 @@ void XiaPinState::updateUI() {
         } else {
             panel.setPreedit(preText);
         }
+    } else if (count > 0) {
+        char aux[128];
+        int alen = spp_engine_copy_aux_text(handle_, aux, static_cast<int>(sizeof(aux)));
+        if (alen > 0) {
+            panel.setAuxUp(fcitx::Text(std::string(aux, static_cast<size_t>(alen))));
+        }
     }
 
-    int count = spp_engine_get_page_candidate_count(handle_);
     if (count > 0) {
         auto candList = std::make_unique<fcitx::CommonCandidateList>();
         int pageSize = spp_engine_get_page_size(handle_);
