@@ -666,6 +666,77 @@ func LoadConfig(path string) (Config, error) {
 	return cfg, nil
 }
 
+// SavePredictConfig atomically updates the "predict" block in the JSON config file at path
+// while preserving all other user settings. If commitOnSpace or maxCandidates is nil, the
+// existing value in the file (or default) is kept untouched.
+func SavePredictConfig(path string, enabled bool, commitOnSpace *bool, maxCandidates *int) error {
+	path = expandHome(strings.TrimSpace(path))
+	if path == "" {
+		return fmt.Errorf("config: empty path")
+	}
+
+	root := make(map[string]any)
+	if data, err := os.ReadFile(path); err == nil && len(strings.TrimSpace(string(data))) > 0 {
+		if err := json.Unmarshal(data, &root); err != nil {
+			return fmt.Errorf("config: parse existing %s: %w", path, err)
+		}
+	}
+
+	pred, ok := root["predict"].(map[string]any)
+	if !ok || pred == nil {
+		pred = make(map[string]any)
+	}
+	pred["enabled"] = enabled
+	if commitOnSpace != nil {
+		pred["commit_on_space"] = *commitOnSpace
+	}
+	if maxCandidates != nil {
+		mc := *maxCandidates
+		if mc < 1 {
+			mc = 1
+		} else if mc > 32 {
+			mc = 32
+		}
+		pred["max_candidates"] = mc
+	}
+	root["predict"] = pred
+
+	out, err := json.MarshalIndent(root, "", "  ")
+	if err != nil {
+		return err
+	}
+	out = append(out, '\n')
+
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".config-*.json.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.Write(out); err != nil {
+		tmp.Close()
+		os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Chmod(0o644); err != nil {
+		tmp.Close()
+		os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		os.Remove(tmpPath)
+		return err
+	}
+	return nil
+}
+
 // DefaultPunctuationMap returns the Chinese punctuation mapping extracted from
 // /usr/share/fcitx/data/punc.mb.zh_CN. Unpaired entries have [1] == ""; paired
 // entries alternate [0] and [1].

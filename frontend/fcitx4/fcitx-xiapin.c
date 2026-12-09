@@ -2,9 +2,12 @@
 
 #include "../../include/xiapin_bridge.h"
 
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <fcitx/fcitx.h>
+#include <fcitx-config/fcitx-config.h>
 #include <fcitx-config/hotkey.h>
+#include <fcitx-config/xdg.h>
 #include <fcitx-utils/utils.h>
 #include <fcitx/candidate.h>
 #include <fcitx/context.h>
@@ -15,14 +18,74 @@
 #include <fcitx/ui.h>
 
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+typedef struct _FcitxXiaPinConfig {
+    FcitxGenericConfig gconfig;
+    boolean predictEnabled;
+    boolean commitOnSpace;
+    int maxCandidates;
+} FcitxXiaPinConfig;
+
+CONFIG_BINDING_BEGIN(FcitxXiaPinConfig)
+CONFIG_BINDING_REGISTER("Predict", "Enabled", predictEnabled)
+CONFIG_BINDING_REGISTER("Predict", "CommitOnSpace", commitOnSpace)
+CONFIG_BINDING_REGISTER("Predict", "MaxCandidates", maxCandidates)
+CONFIG_BINDING_END()
+
+CONFIG_DESC_DEFINE(get_xiapin_config_desc, "fcitx-xiapin.desc")
 
 typedef struct _FcitxXiaPin {
     FcitxInstance* owner;
     uint64_t handle;
     int ui_visible;
 } FcitxXiaPin;
+
+static void sync_fcitx_config_if_newer(FcitxXiaPin* spp) {
+    if (!spp || spp->handle == 0) {
+        return;
+    }
+    FcitxConfigFileDesc* desc = get_xiapin_config_desc();
+    if (!desc) {
+        return;
+    }
+    char* fpath = NULL;
+    FILE* fp = FcitxXDGGetFileUserWithPrefix("conf", "fcitx-xiapin.config", "r", &fpath);
+    if (!fp) {
+        if (fpath) free(fpath);
+        return;
+    }
+    int should_apply = 1;
+    if (fpath) {
+        struct stat st;
+        if (stat(fpath, &st) == 0) {
+            int64_t json_mtime = spp_engine_get_config_mtime(spp->handle);
+            if (json_mtime > 0 && (int64_t)st.st_mtime < json_mtime) {
+                should_apply = 0;
+            }
+        }
+        free(fpath);
+    }
+    if (should_apply) {
+        FcitxConfigFile* cfile = FcitxConfigParseConfigFileFp(fp, desc);
+        if (cfile) {
+            FcitxXiaPinConfig cfg;
+            memset(&cfg, 0, sizeof(cfg));
+            FcitxXiaPinConfigConfigBind(&cfg, cfile, desc);
+            FcitxConfigBindSync((FcitxGenericConfig*)&cfg);
+            spp_engine_set_predict_options(
+                spp->handle,
+                cfg.predictEnabled ? 1 : 0,
+                cfg.commitOnSpace ? 1 : 0,
+                cfg.maxCandidates
+            );
+            FcitxConfigFree((FcitxGenericConfig*)&cfg);
+        }
+    }
+    fclose(fp);
+}
 
 static uint32_t translate_fcitx4_mods(unsigned int state) {
     uint32_t mods = 0;
@@ -174,13 +237,47 @@ static INPUT_RETURN_VALUE spp_get_cand_word(void* arg, FcitxCandidateWord* candW
     return apply_action(spp, act);
 }
 
+static void spp_toggle_predict_cb(void* arg) {
+    FcitxXiaPin* spp = (FcitxXiaPin*)arg;
+    if (!spp || spp->handle == 0) {
+        return;
+    }
+    int next = spp_engine_get_predict_enabled(spp->handle) ? 0 : 1;
+    spp_engine_set_predict_enabled(spp->handle, next);
+    if (!next && !spp_engine_is_composing(spp->handle) && spp->ui_visible) {
+        clear_ui(spp);
+        FcitxUIUpdateInputWindow(spp->owner);
+    }
+    FcitxUIRefreshStatus(spp->owner, "xiapin-predict");
+}
+
+static boolean spp_get_predict_cb(void* arg) {
+    FcitxXiaPin* spp = (FcitxXiaPin*)arg;
+    if (!spp || spp->handle == 0) {
+        return false;
+    }
+    return spp_engine_get_predict_enabled(spp->handle) != 0;
+}
+
 static boolean spp_init_cb(void* arg) {
     FcitxXiaPin* spp = (FcitxXiaPin*)arg;
     FcitxInstanceSetContext(spp->owner, CONTEXT_IM_KEYBOARD_LAYOUT, "us");
     FcitxInputState* input = FcitxInstanceGetInputState(spp->owner);
     FcitxInputStateSetIsDoInputOnly(input, true);
+    FcitxUISetStatusVisable(spp->owner, "xiapin-predict", true);
+    FcitxUIRefreshStatus(spp->owner, "xiapin-predict");
     spp_engine_focus_in(spp->handle, "fcitx4");
     return true;
+}
+
+static void spp_on_close_cb(void* arg, FcitxIMCloseEventType event) {
+    FcitxXiaPin* spp = (FcitxXiaPin*)arg;
+    if (!spp) {
+        return;
+    }
+    if (event == CET_SwitchIM) {
+        FcitxUISetStatusVisable(spp->owner, "xiapin-predict", false);
+    }
 }
 
 static void spp_reset_cb(void* arg) {
@@ -211,7 +308,16 @@ static void spp_save_cb(void* arg) {
 
 static void spp_reload_config_cb(void* arg) {
     FcitxXiaPin* spp = (FcitxXiaPin*)arg;
+    if (!spp || spp->handle == 0) {
+        return;
+    }
     spp_engine_reload_config(spp->handle);
+    sync_fcitx_config_if_newer(spp);
+    if (!spp_engine_get_predict_enabled(spp->handle) && !spp_engine_is_composing(spp->handle) && spp->ui_visible) {
+        clear_ui(spp);
+        FcitxUIUpdateInputWindow(spp->owner);
+    }
+    FcitxUIRefreshStatus(spp->owner, "xiapin-predict");
 }
 
 static void* spp_create(FcitxInstance* instance) {
@@ -227,20 +333,36 @@ static void* spp_create(FcitxInstance* instance) {
     spp->owner = instance;
     spp->handle = handle;
 
-    FcitxInstanceRegisterIM(
+    sync_fcitx_config_if_newer(spp);
+
+    FcitxUIRegisterStatus(
+        instance,
+        spp,
+        "xiapin-predict",
+        "联想",
+        "智能联想",
+        spp_toggle_predict_cb,
+        spp_get_predict_cb
+    );
+    FcitxUISetStatusVisable(instance, "xiapin-predict", false);
+
+    FcitxIMIFace iface;
+    memset(&iface, 0, sizeof(iface));
+    iface.Init = spp_init_cb;
+    iface.ResetIM = spp_reset_cb;
+    iface.DoInput = spp_do_input_cb;
+    iface.GetCandWords = spp_get_cand_words_cb;
+    iface.Save = spp_save_cb;
+    iface.ReloadConfig = spp_reload_config_cb;
+    iface.OnClose = spp_on_close_cb;
+
+    FcitxInstanceRegisterIMv2(
         instance,
         spp,
         "xiapin",
         "虾拼 (XiaPin)",
         "shuangpin",
-        spp_init_cb,
-        spp_reset_cb,
-        spp_do_input_cb,
-        spp_get_cand_words_cb,
-        NULL,
-        spp_save_cb,
-        spp_reload_config_cb,
-        NULL,
+        iface,
         5,
         "zh_CN"
     );
@@ -260,7 +382,13 @@ static void spp_destroy(void* arg) {
     spp_global_shutdown();
 }
 
-FCITX_DEFINE_PLUGIN(fcitx_xiapin, ime, FcitxIMClass) = {
+FCITX_DEFINE_PLUGIN(fcitx_xiapin, ime2, FcitxIMClass2) = {
     spp_create,
-    spp_destroy
+    spp_destroy,
+    spp_reload_config_cb,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+    NULL
 };

@@ -59,6 +59,10 @@ void spp_engine_set_surrounding_text(uint64_t handle, const char* text_utf8, int
 /* State & config helpers. */
 int spp_engine_set_scheme(uint64_t handle, const char* scheme_name);
 int spp_engine_reload_config(uint64_t handle);
+int spp_engine_get_predict_enabled(uint64_t handle);
+int spp_engine_set_predict_enabled(uint64_t handle, int enabled);
+int spp_engine_set_predict_options(uint64_t handle, int enabled, int commit_on_space, int max_candidates);
+int64_t spp_engine_get_config_mtime(uint64_t handle);
 int spp_engine_get_mode(uint64_t handle);
 int spp_engine_get_punc(uint64_t handle);
 int spp_engine_is_composing(uint64_t handle);

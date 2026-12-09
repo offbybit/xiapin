@@ -36,9 +36,11 @@ install: all
 	@ADDON_LIB_DIR="$$( $(PKG_CONFIG) --variable=libdir fcitx )/fcitx"; \
 	 FCITX_PREFIX="$$( $(PKG_CONFIG) --variable=prefix fcitx )"; \
 	 ADDON_CFG_DIR="$${FCITX_PREFIX:-/usr}/share/fcitx/addon"; \
+	 DESC_CFG_DIR="$${FCITX_PREFIX:-/usr}/share/fcitx/configdesc"; \
 	 echo "Install Fcitx4 addon (requires sudo for system Fcitx4 addon dirs):"; \
 	 echo "  sudo install -m 0755 fcitx-xiapin.so $$ADDON_LIB_DIR/fcitx-xiapin.so"; \
 	 echo "  sudo install -m 0644 fcitx-xiapin.conf $$ADDON_CFG_DIR/fcitx-xiapin.conf"; \
+	 echo "  sudo install -m 0644 fcitx-xiapin.desc $$DESC_CFG_DIR/fcitx-xiapin.desc"; \
 	 echo "Then run: fcitx -r"
 
 clean:

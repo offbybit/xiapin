@@ -66,6 +66,7 @@ if [[ "${HAS_FCITX4}" == "1" ]]; then
     fcitx-xiapin.so
   install -m 0755 "${REPO_ROOT}/frontend/fcitx4/fcitx-xiapin.so"   "${TAR_ROOT}/fcitx4/fcitx-xiapin.so"
   install -m 0644 "${REPO_ROOT}/frontend/fcitx4/fcitx-xiapin.conf" "${TAR_ROOT}/fcitx4/fcitx-xiapin.conf"
+  install -m 0644 "${REPO_ROOT}/frontend/fcitx4/fcitx-xiapin.desc" "${TAR_ROOT}/fcitx4/fcitx-xiapin.desc"
 fi
 
 cat > "${TAR_ROOT}/install.sh" <<'INSTALL_EOF'
@@ -133,6 +134,7 @@ if [[ "${MODE}" == "--fcitx4" || "${MODE}" == "--all" ]]; then
     echo "  sudo install -m 0755 \"${PKG_DIR}/lib/libxiapin.so\" /usr/lib/x86_64-linux-gnu/libxiapin.so"
     echo "  sudo install -m 0755 \"${PKG_DIR}/fcitx4/fcitx-xiapin.so\" /usr/lib/x86_64-linux-gnu/fcitx/fcitx-xiapin.so"
     echo "  sudo install -m 0644 \"${PKG_DIR}/fcitx4/fcitx-xiapin.conf\" /usr/share/fcitx/addon/fcitx-xiapin.conf"
+    echo "  sudo install -m 0644 \"${PKG_DIR}/fcitx4/fcitx-xiapin.desc\" /usr/share/fcitx/configdesc/fcitx-xiapin.desc"
     echo "  sudo ldconfig && fcitx -r"
   else
     echo "[xiapin] Fcitx 4 plugin not included in this archive."
@@ -199,11 +201,12 @@ EOF
   chmod 0644 "${DEB_ROOT}/usr/share/ibus/component/xiapin.xml"
 
   if [[ "${HAS_FCITX4}" == "1" ]]; then
-    mkdir -p "${DEB_ROOT}/usr/lib/x86_64-linux-gnu/fcitx" "${DEB_ROOT}/usr/share/fcitx/addon"
+    mkdir -p "${DEB_ROOT}/usr/lib/x86_64-linux-gnu/fcitx" "${DEB_ROOT}/usr/share/fcitx/addon" "${DEB_ROOT}/usr/share/fcitx/configdesc"
     make -C "${REPO_ROOT}/frontend/fcitx4" clean >/dev/null
     make -C "${REPO_ROOT}/frontend/fcitx4" RPATH_FLAGS="" fcitx-xiapin.so
     install -m 0755 "${REPO_ROOT}/frontend/fcitx4/fcitx-xiapin.so"   "${DEB_ROOT}/usr/lib/x86_64-linux-gnu/fcitx/fcitx-xiapin.so"
     install -m 0644 "${REPO_ROOT}/frontend/fcitx4/fcitx-xiapin.conf" "${DEB_ROOT}/usr/share/fcitx/addon/fcitx-xiapin.conf"
+    install -m 0644 "${REPO_ROOT}/frontend/fcitx4/fcitx-xiapin.desc" "${DEB_ROOT}/usr/share/fcitx/configdesc/fcitx-xiapin.desc"
   fi
 
   install -m 0644 "${REPO_ROOT}/README.md"                 "${DEB_ROOT}/usr/share/doc/xiapin/README.md"

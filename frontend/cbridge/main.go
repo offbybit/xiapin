@@ -22,10 +22,11 @@ import (
 )
 
 type engineSlot struct {
-	mu       sync.Mutex
-	eng      core.Engine
-	lastAct  core.Action
-	pageSize int
+	mu             sync.Mutex
+	eng            core.Engine
+	lastAct        core.Action
+	pageSize       int
+	predictEnabled bool
 }
 
 var (
@@ -306,8 +307,9 @@ func spp_engine_create() C.uint64_t {
 	id := nextID.Add(1)
 	handlesMu.Lock()
 	handles[id] = &engineSlot{
-		eng:      eng,
-		pageSize: ps,
+		eng:            eng,
+		pageSize:       ps,
+		predictEnabled: cfg.Predict.Enabled,
 	}
 	handlesMu.Unlock()
 	return C.uint64_t(id)
@@ -469,7 +471,115 @@ func spp_engine_reload_config(handle C.uint64_t) C.int {
 	if cfg.Keymap.PageSize >= 1 {
 		slot.pageSize = cfg.Keymap.PageSize
 	}
+	slot.predictEnabled = cfg.Predict.Enabled
+	if !cfg.Predict.Enabled && !slot.eng.State().Composing {
+		slot.lastAct.Candidates = nil
+		slot.lastAct.AuxText = ""
+	}
+	globalMu.Lock()
+	globalCfg = cfg
+	globalMu.Unlock()
 	return 0
+}
+
+//export spp_engine_get_predict_enabled
+func spp_engine_get_predict_enabled(handle C.uint64_t) C.int {
+	slot := getSlot(uint64(handle))
+	if slot == nil {
+		return 0
+	}
+	slot.mu.Lock()
+	en := slot.predictEnabled
+	slot.mu.Unlock()
+	if en {
+		return 1
+	}
+	return 0
+}
+
+func applyPredictOptions(handle uint64, enabled bool, commitOnSpace *bool, maxCandidates *int) C.int {
+	slot := getSlot(handle)
+	if slot == nil {
+		return -1
+	}
+	globalMu.Lock()
+	cfg := globalCfg
+	cfgPath := cfg.Paths.ConfigPath
+	cfg.Predict.Enabled = enabled
+	if commitOnSpace != nil {
+		cfg.Predict.CommitOnSpace = *commitOnSpace
+	}
+	if maxCandidates != nil {
+		mc := *maxCandidates
+		if mc < 1 {
+			mc = 1
+		} else if mc > 32 {
+			mc = 32
+		}
+		cfg.Predict.MaxCandidates = mc
+	}
+	globalCfg = cfg
+	globalMu.Unlock()
+
+	slot.mu.Lock()
+	if slot.eng == nil {
+		slot.mu.Unlock()
+		return -1
+	}
+	err := slot.eng.ReloadConfig(cfg)
+	if err == nil {
+		slot.predictEnabled = cfg.Predict.Enabled
+		if !cfg.Predict.Enabled && !slot.eng.State().Composing {
+			slot.lastAct.Candidates = nil
+			slot.lastAct.AuxText = ""
+		}
+	}
+	slot.mu.Unlock()
+	if err != nil {
+		return -1
+	}
+	if cfgPath != "" {
+		_ = config.SavePredictConfig(cfgPath, cfg.Predict.Enabled, commitOnSpace, maxCandidates)
+	}
+	return 0
+}
+
+//export spp_engine_set_predict_enabled
+func spp_engine_set_predict_enabled(handle C.uint64_t, enabled C.int) C.int {
+	return applyPredictOptions(uint64(handle), enabled != 0, nil, nil)
+}
+
+//export spp_engine_set_predict_options
+func spp_engine_set_predict_options(handle C.uint64_t, enabled C.int, commitOnSpace C.int, maxCandidates C.int) C.int {
+	var cosPtr *bool
+	if commitOnSpace >= 0 {
+		v := commitOnSpace != 0
+		cosPtr = &v
+	}
+	var mcPtr *int
+	if maxCandidates > 0 {
+		v := int(maxCandidates)
+		mcPtr = &v
+	}
+	return applyPredictOptions(uint64(handle), enabled != 0, cosPtr, mcPtr)
+}
+
+//export spp_engine_get_config_mtime
+func spp_engine_get_config_mtime(handle C.uint64_t) C.int64_t {
+	if getSlot(uint64(handle)) == nil {
+		return 0
+	}
+	globalMu.Lock()
+	cfgPath := globalCfg.Paths.ConfigPath
+	globalMu.Unlock()
+	if cfgPath == "" {
+		return 0
+	}
+	st, err := os.Stat(cfgPath)
+	if err != nil {
+		return 0
+	}
+	return C.int64_t(st.ModTime().Unix())
 }
 
 //export spp_engine_get_mode

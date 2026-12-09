@@ -1266,6 +1266,9 @@ func (e *engineImpl) applyReloadedConfigLocked(cfg config.Config, tbl *shuangpin
 	e.context.Reconfigure(cfg.Context)
 	e.decoder.Reconfigure(cfg.Decoder)
 	e.applyConfigDefaultsAndBindingsLocked()
+	if !cfg.Predict.Enabled && e.predicting {
+		e.clearPreeditLocked()
+	}
 	if e.isComposing() {
 		e.pageIndex = 0
 		e.cursorInPage = 0
