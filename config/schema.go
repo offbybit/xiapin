@@ -530,7 +530,7 @@ func DefaultConfig() Config {
 		},
 		Predict: PredictConfig{
 			Enabled:       false,
-			MaxCandidates: 14,
+			MaxCandidates: 4,
 			CommitOnSpace: true,
 			Icon:          "✦",
 		},
@@ -655,7 +655,7 @@ func LoadConfig(path string) (Config, error) {
 	cfg.Reranker.UDSSocket = expandHome(cfg.Reranker.UDSSocket)
 
 	if cfg.Predict.MaxCandidates <= 0 {
-		cfg.Predict.MaxCandidates = 14
+		cfg.Predict.MaxCandidates = 4
 	} else if cfg.Predict.MaxCandidates > 32 {
 		cfg.Predict.MaxCandidates = 32
 	}
@@ -666,10 +666,9 @@ func LoadConfig(path string) (Config, error) {
 	return cfg, nil
 }
 
-// SavePredictConfig atomically updates the "predict" block in the JSON config file at path
-// while preserving all other user settings. If commitOnSpace or maxCandidates is nil, the
-// existing value in the file (or default) is kept untouched.
-func SavePredictConfig(path string, enabled bool, commitOnSpace *bool, maxCandidates *int) error {
+// SaveMenuConfig atomically updates menu-editable settings (keymap.page_size and predict.*)
+// in the JSON config file at path while preserving all other user settings.
+func SaveMenuConfig(path string, pageSize *int, enabled *bool, commitOnSpace *bool, maxCandidates *int) error {
 	path = expandHome(strings.TrimSpace(path))
 	if path == "" {
 		return fmt.Errorf("config: empty path")
@@ -682,24 +681,43 @@ func SavePredictConfig(path string, enabled bool, commitOnSpace *bool, maxCandid
 		}
 	}
 
-	pred, ok := root["predict"].(map[string]any)
-	if !ok || pred == nil {
-		pred = make(map[string]any)
-	}
-	pred["enabled"] = enabled
-	if commitOnSpace != nil {
-		pred["commit_on_space"] = *commitOnSpace
-	}
-	if maxCandidates != nil {
-		mc := *maxCandidates
-		if mc < 1 {
-			mc = 1
-		} else if mc > 32 {
-			mc = 32
+	if pageSize != nil {
+		ps := *pageSize
+		if ps < 1 {
+			ps = 1
+		} else if ps > 10 {
+			ps = 10
 		}
-		pred["max_candidates"] = mc
+		km, ok := root["keymap"].(map[string]any)
+		if !ok || km == nil {
+			km = make(map[string]any)
+		}
+		km["page_size"] = ps
+		root["keymap"] = km
 	}
-	root["predict"] = pred
+
+	if enabled != nil || commitOnSpace != nil || maxCandidates != nil {
+		pred, ok := root["predict"].(map[string]any)
+		if !ok || pred == nil {
+			pred = make(map[string]any)
+		}
+		if enabled != nil {
+			pred["enabled"] = *enabled
+		}
+		if commitOnSpace != nil {
+			pred["commit_on_space"] = *commitOnSpace
+		}
+		if maxCandidates != nil {
+			mc := *maxCandidates
+			if mc < 1 {
+				mc = 1
+			} else if mc > 32 {
+				mc = 32
+			}
+			pred["max_candidates"] = mc
+		}
+		root["predict"] = pred
+	}
 
 	out, err := json.MarshalIndent(root, "", "  ")
 	if err != nil {
@@ -735,6 +753,13 @@ func SavePredictConfig(path string, enabled bool, commitOnSpace *bool, maxCandid
 		return err
 	}
 	return nil
+}
+
+// SavePredictConfig atomically updates the "predict" block in the JSON config file at path
+// while preserving all other user settings. If commitOnSpace or maxCandidates is nil, the
+// existing value in the file (or default) is kept untouched.
+func SavePredictConfig(path string, enabled bool, commitOnSpace *bool, maxCandidates *int) error {
+	return SaveMenuConfig(path, nil, &enabled, commitOnSpace, maxCandidates)
 }
 
 // DefaultPunctuationMap returns the Chinese punctuation mapping extracted from

@@ -24,12 +24,14 @@
 
 typedef struct _FcitxXiaPinConfig {
     FcitxGenericConfig gconfig;
+    int pageSize;
     boolean predictEnabled;
     boolean commitOnSpace;
     int maxCandidates;
 } FcitxXiaPinConfig;
 
 CONFIG_BINDING_BEGIN(FcitxXiaPinConfig)
+CONFIG_BINDING_REGISTER("General", "PageSize", pageSize)
 CONFIG_BINDING_REGISTER("Predict", "Enabled", predictEnabled)
 CONFIG_BINDING_REGISTER("Predict", "CommitOnSpace", commitOnSpace)
 CONFIG_BINDING_REGISTER("Predict", "MaxCandidates", maxCandidates)
@@ -75,6 +77,9 @@ static void sync_fcitx_config_if_newer(FcitxXiaPin* spp) {
             memset(&cfg, 0, sizeof(cfg));
             FcitxXiaPinConfigConfigBind(&cfg, cfile, desc);
             FcitxConfigBindSync((FcitxGenericConfig*)&cfg);
+            if (cfg.pageSize >= 1 && cfg.pageSize <= 10) {
+                spp_engine_set_page_size(spp->handle, cfg.pageSize);
+            }
             spp_engine_set_predict_options(
                 spp->handle,
                 cfg.predictEnabled ? 1 : 0,
@@ -126,6 +131,21 @@ static void clear_ui(FcitxXiaPin* spp) {
 }
 
 static INPUT_RETURN_VALUE spp_get_cand_word(void* arg, FcitxCandidateWord* candWord);
+static void sync_ui_from_engine(FcitxXiaPin* spp);
+
+static boolean spp_paging_cb(void* arg, boolean prev) {
+    FcitxXiaPin* spp = (FcitxXiaPin*)arg;
+    if (!spp || spp->handle == 0) {
+        return false;
+    }
+    uint32_t keyval = prev ? 0xFF55u : 0xFF56u; /* Page_Up / Page_Down */
+    int act = spp_engine_process_key(spp->handle, keyval, 0, 0);
+    if (act == SPP_ACTION_UPDATE) {
+        sync_ui_from_engine(spp);
+        return true;
+    }
+    return false;
+}
 
 static void sync_ui_from_engine(FcitxXiaPin* spp) {
     FcitxInputState* input = FcitxInstanceGetInputState(spp->owner);
@@ -173,6 +193,12 @@ static void sync_ui_from_engine(FcitxXiaPin* spp) {
     if (pageSize > 0) {
         FcitxCandidateWordSetPageSize(candList, pageSize);
     }
+
+    int pageIdx = spp_engine_get_page_index(spp->handle);
+    int totalCands = spp_engine_get_total_candidates(spp->handle);
+    boolean hasPrev = (pageIdx > 0) ? true : false;
+    boolean hasNext = (pageSize > 0 && (pageIdx + 1) * pageSize < totalCands) ? true : false;
+    FcitxCandidateWordSetOverridePaging(candList, hasPrev, hasNext, spp_paging_cb, spp, NULL);
 
     int cursorIdx = spp_engine_get_cursor_in_page(spp->handle);
     char cbuf[256];

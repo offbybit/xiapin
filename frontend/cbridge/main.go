@@ -564,6 +564,44 @@ func spp_engine_set_predict_options(handle C.uint64_t, enabled C.int, commitOnSp
 	return applyPredictOptions(uint64(handle), enabled != 0, cosPtr, mcPtr)
 }
 
+//export spp_engine_set_page_size
+func spp_engine_set_page_size(handle C.uint64_t, pageSize C.int) C.int {
+	slot := getSlot(uint64(handle))
+	if slot == nil {
+		return -1
+	}
+	ps := int(pageSize)
+	if ps < 1 {
+		ps = 1
+	} else if ps > 10 {
+		ps = 10
+	}
+	globalMu.Lock()
+	cfg := globalCfg
+	cfgPath := cfg.Paths.ConfigPath
+	cfg.Keymap.PageSize = ps
+	globalCfg = cfg
+	globalMu.Unlock()
+
+	slot.mu.Lock()
+	if slot.eng == nil {
+		slot.mu.Unlock()
+		return -1
+	}
+	err := slot.eng.ReloadConfig(cfg)
+	if err == nil {
+		slot.pageSize = ps
+	}
+	slot.mu.Unlock()
+	if err != nil {
+		return -1
+	}
+	if cfgPath != "" {
+		_ = config.SaveMenuConfig(cfgPath, &ps, nil, nil, nil)
+	}
+	return 0
+}
+
 //export spp_engine_get_config_mtime
 func spp_engine_get_config_mtime(handle C.uint64_t) C.int64_t {
 	if getSlot(uint64(handle)) == nil {

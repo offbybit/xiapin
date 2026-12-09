@@ -34,17 +34,22 @@ func TestSavePredictConfigPreservesOtherSettings(t *testing.T) {
 		t.Fatalf("unexpected predict after toggle off: %+v", cfg.Predict)
 	}
 
-	// Update all three options
+	// Update all three options plus page_size via SaveMenuConfig
+	ps := 5
+	en := true
 	cos := false
-	mc := 10
-	if err := SavePredictConfig(cfgPath, true, &cos, &mc); err != nil {
-		t.Fatalf("SavePredictConfig(options): %v", err)
+	mc := 4
+	if err := SaveMenuConfig(cfgPath, &ps, &en, &cos, &mc); err != nil {
+		t.Fatalf("SaveMenuConfig: %v", err)
 	}
 	cfg, err = LoadConfig(cfgPath)
 	if err != nil {
 		t.Fatalf("LoadConfig 2: %v", err)
 	}
-	if !cfg.Predict.Enabled || cfg.Predict.CommitOnSpace || cfg.Predict.MaxCandidates != 10 {
-		t.Fatalf("unexpected predict after options update: %+v", cfg.Predict)
+	if cfg.Keymap.PageSize != 5 || !cfg.Predict.Enabled || cfg.Predict.CommitOnSpace || cfg.Predict.MaxCandidates != 4 {
+		t.Fatalf("unexpected config after SaveMenuConfig: page_size=%d predict=%+v", cfg.Keymap.PageSize, cfg.Predict)
+	}
+	if DefaultConfig().Predict.MaxCandidates != 4 {
+		t.Fatalf("expected default predict.max_candidates=4, got %d", DefaultConfig().Predict.MaxCandidates)
 	}
 }

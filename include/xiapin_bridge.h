@@ -62,6 +62,7 @@ int spp_engine_reload_config(uint64_t handle);
 int spp_engine_get_predict_enabled(uint64_t handle);
 int spp_engine_set_predict_enabled(uint64_t handle, int enabled);
 int spp_engine_set_predict_options(uint64_t handle, int enabled, int commit_on_space, int max_candidates);
+int spp_engine_set_page_size(uint64_t handle, int page_size);
 int64_t spp_engine_get_config_mtime(uint64_t handle);
 int spp_engine_get_mode(uint64_t handle);
 int spp_engine_get_punc(uint64_t handle);

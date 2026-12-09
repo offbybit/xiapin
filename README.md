@@ -100,7 +100,7 @@ cd xiapin-v0.1.1-linux-amd64
   },
   "predict": {
     "enabled": true,
-    "max_candidates": 14,
+    "max_candidates": 4,
     "commit_on_space": true,
     "icon": "✦"
   }

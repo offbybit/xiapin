@@ -1391,7 +1391,7 @@ func (e *engineImpl) populatePredictionsLocked() {
 
 	maxCands := e.cfg.Predict.MaxCandidates
 	if maxCands <= 0 {
-		maxCands = e.pageSize * 2
+		maxCands = 4
 	}
 
 	// Build 1-char logP map so we can compute exact conditional log P(c1 | ctx, c0) for 2-char predictions.

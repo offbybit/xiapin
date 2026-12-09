@@ -19,7 +19,7 @@
   },
   "predict": {
     "enabled": true,
-    "max_candidates": 14,
+    "max_candidates": 4,
     "commit_on_space": true,
     "icon": "✦"
   }

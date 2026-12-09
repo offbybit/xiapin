@@ -1,3 +1,10 @@
+[General/PageSize]
+Type=Integer
+DefaultValue=7
+Min=1
+Max=10
+Description=每页候选词数
+
 [Predict/Enabled]
 Type=Boolean
 DefaultValue=True
@@ -10,10 +17,10 @@ Description=空格键直接上屏首条联想词
 
 [Predict/MaxCandidates]
 Type=Integer
-DefaultValue=14
+DefaultValue=4
 Min=1
 Max=32
-Description=最大联想候选词数
+Description=联想候选总数（跨翻页）
 
 [DescriptionFile]
 LocaleDomain=fcitx-xiapin
