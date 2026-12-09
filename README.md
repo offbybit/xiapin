@@ -94,8 +94,8 @@ cd xiapin-v0.1.1-linux-amd64
     "trigger_mode": "per_key",
     "timeout_ms": 25,
     "top_k": 16,
-    "base_weight": 0.35,
-    "rerank_weight": 2.2,
+    "base_weight": 0.75,
+    "rerank_weight": 1.6,
     "model_path": "~/.local/share/xiapin/gpt2_distil_zh_q8.bin"
   },
   "predict": {

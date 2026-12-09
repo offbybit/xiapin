@@ -25,11 +25,13 @@
 #define GPT2_HEADER_SIZE 64u
 #define MAX_CTX_CHARS 48
 #define MAX_PREFIX_TOKS (MAX_CTX_CHARS + 1) /* [BOS] + <=48 chars = 49 */
-#define MAX_SEQ_LEN (MAX_PREFIX_TOKS + 2)
+#define MAX_CAND_CHARS 8
+#define MAX_TREE_DEPTH (MAX_CAND_CHARS - 1)
+#define MAX_SEQ_LEN (MAX_PREFIX_TOKS + MAX_CAND_CHARS)
 #define MAX_BATCH 16
 #define MAX_EVAL_CANDS 64
-#define MAX_CAND_CHARS 8
-#define MAX_BRANCHES 6
+#define MAX_BRANCHES 16
+#define PRED_BRANCHES 6
 #ifndef GPT2_OMP_THREADS
 #define GPT2_OMP_THREADS 8
 #endif
@@ -106,6 +108,8 @@ typedef struct {
     float* proj;       /* [MAX_BATCH * H] */
     float* ff_mid;     /* [MAX_BATCH * I] */
     float* branch_h;   /* [MAX_BRANCHES * H] */
+    float* tree_kv_k;  /* [L * MAX_TREE_DEPTH * MAX_BRANCHES * H] */
+    float* tree_kv_v;  /* [L * MAX_TREE_DEPTH * MAX_BRANCHES * H] */
     float* att_scores; /* [MAX_SEQ_LEN] */
 } gpt2_state;
 
@@ -781,17 +785,26 @@ static void forward_prefix_chunk(gpt2_state* st, const uint32_t* tids, uint32_t 
     layer_norm_vec(st->x + (size_t)(count - 1u) * H, st->cached_last_h, st->ln_f_w, st->ln_f_b, H);
 }
 
-/* Forward B independent branch tokens (e.g., unique first chars of 2-char candidates)
-   at the SAME position `prefix_len`, attending to persistent KV-Cache [0..prefix_len-1] + self,
-   WITHOUT modifying the persistent prefix KV-Cache. Writes final norm vectors to st->branch_h[0..B-1]. */
-static void forward_branches(gpt2_state* st, const uint32_t* branch_tids, uint32_t B, uint32_t prefix_len) {
+/* Forward B tree nodes at tree depth `depth` (position `prefix_len + depth`),
+   attending to persistent KV-Cache [0..prefix_len-1], ancestor tree KV slots [0..depth-1],
+   and self, WITHOUT modifying the persistent prefix KV-Cache.
+   When `save_kv != 0`, stores each node's K/V into tree_kv_{k,v}[layer][depth][b] for child steps.
+   Writes final norm vectors to st->branch_h[0..B-1]. */
+static void forward_tree_step(gpt2_state* st,
+                              const uint32_t* step_tids,
+                              const int32_t* branch_anc,
+                              uint32_t depth,
+                              uint32_t B,
+                              uint32_t prefix_len,
+                              int save_kv) {
     const uint32_t H = st->hidden_size;
     const uint32_t I = st->inter_size;
     const uint32_t heads = st->num_heads;
     const uint32_t hd = st->head_dim;
     const float inv_sqrt_hd = 1.0f / sqrtf((float)hd);
+    const uint32_t pos = prefix_len + depth;
 
-    embed_tokens(st, branch_tids, B, prefix_len, 1, st->x);
+    embed_tokens(st, step_tids, B, pos, 1, st->x);
 
     #pragma omp parallel num_threads(GPT2_OMP_THREADS)
     {
@@ -802,6 +815,19 @@ static void forward_branches(gpt2_state* st, const uint32_t* branch_tids, uint32
 
             const float* lk = st->kv_k + (size_t)l * MAX_SEQ_LEN * H;
             const float* lv = st->kv_v + (size_t)l * MAX_SEQ_LEN * H;
+            float* ltk = st->tree_kv_k + (size_t)l * MAX_TREE_DEPTH * MAX_BRANCHES * H;
+            float* ltv = st->tree_kv_v + (size_t)l * MAX_TREE_DEPTH * MAX_BRANCHES * H;
+
+            if (save_kv) {
+                float* tk = ltk + (size_t)depth * MAX_BRANCHES * H;
+                float* tv = ltv + (size_t)depth * MAX_BRANCHES * H;
+                #pragma omp for schedule(static)
+                for (uint32_t b = 0; b < B; b++) {
+                    const float* qkv_b = st->qkv + (size_t)b * 3u * H;
+                    memcpy(tk + (size_t)b * H, qkv_b + H,      H * sizeof(float));
+                    memcpy(tv + (size_t)b * H, qkv_b + 2u * H, H * sizeof(float));
+                }
+            }
 
             const uint32_t total_bh = B * heads;
             #pragma omp for schedule(static)
@@ -823,12 +849,19 @@ static void forward_branches(gpt2_state* st, const uint32_t* branch_tids, uint32
                     att[j] = s;
                     if (s > max_s) max_s = s;
                 }
+                for (uint32_t d = 0; d < depth; d++) {
+                    uint32_t ab = (uint32_t)branch_anc[b * MAX_TREE_DEPTH + d];
+                    const float* ak = ltk + ((size_t)d * MAX_BRANCHES + ab) * H + off;
+                    float s = dot_f32_f32(qh, ak, hd) * inv_sqrt_hd;
+                    att[prefix_len + d] = s;
+                    if (s > max_s) max_s = s;
+                }
                 float s_self = dot_f32_f32(qh, k_self + off, hd) * inv_sqrt_hd;
-                att[prefix_len] = s_self;
+                att[pos] = s_self;
                 if (s_self > max_s) max_s = s_self;
 
                 float sum_e = 0.0f;
-                for (uint32_t j = 0; j <= prefix_len; j++) {
+                for (uint32_t j = 0; j <= pos; j++) {
                     float e = expf(att[j] - max_s);
                     att[j] = e;
                     sum_e += e;
@@ -840,7 +873,13 @@ static void forward_branches(gpt2_state* st, const uint32_t* branch_tids, uint32
                     const float* vj = lv + (size_t)j * H + off;
                     for (uint32_t d = 0; d < hd; d++) oh[d] += p * vj[d];
                 }
-                float p_self = att[prefix_len] * inv_sum;
+                for (uint32_t d = 0; d < depth; d++) {
+                    uint32_t ab = (uint32_t)branch_anc[b * MAX_TREE_DEPTH + d];
+                    float p = att[prefix_len + d] * inv_sum;
+                    const float* av = ltv + ((size_t)d * MAX_BRANCHES + ab) * H + off;
+                    for (uint32_t k = 0; k < hd; k++) oh[k] += p * av[k];
+                }
+                float p_self = att[pos] * inv_sum;
                 const float* vs = v_self + off;
                 for (uint32_t d = 0; d < hd; d++) oh[d] += p_self * vs[d];
             }
@@ -857,6 +896,11 @@ static void forward_branches(gpt2_state* st, const uint32_t* branch_tids, uint32
 
         layer_norm_omp(st->x, st->branch_h, st->ln_f_w, st->ln_f_b, B, H);
     }
+}
+
+/* Forward B independent branch tokens at position `prefix_len` without saving tree KV. */
+static void forward_branches(gpt2_state* st, const uint32_t* branch_tids, uint32_t B, uint32_t prefix_len) {
+    forward_tree_step(st, branch_tids, NULL, 0u, B, prefix_len, 0);
 }
 
 /* Compute log-sum-exp over vocabulary for B hidden vectors in ONE parallel batched INT8 pass over wte. */
@@ -1156,9 +1200,11 @@ int ime_rerank_init(const char* model_path) {
     g_st.kv_v = g_st.kv_k + (size_t)L * MAX_SEQ_LEN * H;
     g_st.cached_last_h = g_st.kv_v + (size_t)L * MAX_SEQ_LEN * H;
 
+    size_t tree_kv_floats = (size_t)L * MAX_TREE_DEPTH * MAX_BRANCHES * H;
     size_t sc_floats =
         (size_t)MAX_BATCH * (7u * H + I) +
         (size_t)MAX_BRANCHES * H +
+        2u * tree_kv_floats +
         MAX_SEQ_LEN;
     g_st.scratch_buf = (float*)malloc(sc_floats * sizeof(float));
     if (!g_st.scratch_buf) {
@@ -1174,6 +1220,8 @@ int ime_rerank_init(const char* model_path) {
     g_st.proj       = sp; sp += (size_t)MAX_BATCH * H;
     g_st.ff_mid     = sp; sp += (size_t)MAX_BATCH * I;
     g_st.branch_h   = sp; sp += (size_t)MAX_BRANCHES * H;
+    g_st.tree_kv_k  = sp; sp += tree_kv_floats;
+    g_st.tree_kv_v  = sp; sp += tree_kv_floats;
     g_st.att_scores = sp;
 
     uint32_t max_dim = I > H ? I : H;
@@ -1427,8 +1475,8 @@ int ime_predict_next(const char* prefix_utf8,
     }
 
     /* Pass 2: 6-branch 2nd-char expansion (single batched forward + single wte pass) */
-    uint32_t B = (uint32_t)(num_top0 < MAX_BRANCHES ? num_top0 : MAX_BRANCHES);
-    uint32_t branch_tids[MAX_BRANCHES];
+    uint32_t B = (uint32_t)(num_top0 < PRED_BRANCHES ? num_top0 : PRED_BRANCHES);
+    uint32_t branch_tids[PRED_BRANCHES];
     for (uint32_t b = 0; b < B; b++) {
         branch_tids[b] = top0[b].vid;
     }
@@ -1687,62 +1735,73 @@ int ime_rerank(const char* prefix_utf8,
             scored_mask[i] = 1;
         }
     } else {
-        /* Multi-char candidates: exact log P(c0|prefix) + log P(c1|prefix,c0) via batched KV-Cache branches */
-        uint32_t branch_tids[MAX_BRANCHES];
-        uint32_t num_branches = 0;
-        int has_tail_cand = 0;
+        /* Multi-char candidates (2..MAX_CAND_CHARS): exact joint log-prob across ALL characters
+           sum_{s=0}^{L-1} log P(c_s | prefix, c_0..c_{s-1}) via batched prefix-tree KV-cache.
+           lse0 is identical for every candidate at step 0 and cancels cleanly during zero-centering. */
+        uint8_t active_mask[MAX_EVAL_CANDS];
+        int32_t cand_anc[MAX_EVAL_CANDS][MAX_TREE_DEPTH];
+        memset(active_mask, 0, (size_t)eval_n);
+
         for (int i = 0; i < eval_n; i++) {
             if (cand_lens[i] != primary_len || cand_has_unk[i]) continue;
-            uint32_t t0 = cand_ids[i][0];
-            int found = 0;
-            for (uint32_t b = 0; b < num_branches; b++) {
-                if (branch_tids[b] == t0) { found = 1; break; }
-            }
-            if (!found) {
-                if (num_branches < MAX_BRANCHES) {
-                    branch_tids[num_branches++] = t0;
-                } else {
-                    has_tail_cand = 1;
-                }
-            }
-        }
-
-        /* lse0 cancels completely during zero-centering unless tail candidates exist outside MAX_BRANCHES. */
-        float lse0 = 0.0f;
-        if (has_tail_cand) {
-            if (!g_st.cached_lse0_valid) {
-                compute_lse_batch(&g_st, g_st.cached_last_h, 1u, &g_st.cached_lse0);
-                g_st.cached_lse0_valid = 1;
-            }
-            lse0 = g_st.cached_lse0;
-        }
-
-        float branch_lse1[MAX_BRANCHES];
-        if (num_branches > 0) {
-            forward_branches(&g_st, branch_tids, num_branches, g_st.cached_len);
-            compute_lse_batch(&g_st, g_st.branch_h, num_branches, branch_lse1);
+            raw_scores[i] = token_logit(&g_st, g_st.cached_last_h, cand_ids[i][0]);
+            active_mask[i] = 1;
         }
 
         const uint32_t H = g_st.hidden_size;
-        for (int i = 0; i < eval_n; i++) {
-            if (cand_lens[i] != primary_len || cand_has_unk[i]) continue;
-            uint32_t t0 = cand_ids[i][0];
-            uint32_t t1 = cand_ids[i][1];
-            float lp0 = token_logit(&g_st, g_st.cached_last_h, t0) - lse0;
+        for (uint32_t step = 1u; step < primary_len; step++) {
+            uint32_t depth = step - 1u;
+            uint32_t branch_tids[MAX_BRANCHES];
+            int32_t branch_parent[MAX_BRANCHES];
+            int32_t branch_anc[MAX_BRANCHES * MAX_TREE_DEPTH];
+            uint32_t num_branches = 0;
 
-            int bidx = -1;
-            for (uint32_t b = 0; b < num_branches; b++) {
-                if (branch_tids[b] == t0) { bidx = (int)b; break; }
+            for (int i = 0; i < eval_n; i++) {
+                if (!active_mask[i]) continue;
+                uint32_t tok = cand_ids[i][depth];
+                int32_t par = (depth > 0u) ? cand_anc[i][depth - 1u] : -1;
+                int found = -1;
+                for (uint32_t b = 0; b < num_branches; b++) {
+                    if (branch_tids[b] == tok && branch_parent[b] == par) {
+                        found = (int)b;
+                        break;
+                    }
+                }
+                if (found >= 0) {
+                    cand_anc[i][depth] = found;
+                } else if (num_branches < MAX_BRANCHES) {
+                    uint32_t b = num_branches++;
+                    branch_tids[b] = tok;
+                    branch_parent[b] = par;
+                    for (uint32_t d = 0; d < depth; d++) {
+                        branch_anc[b * MAX_TREE_DEPTH + d] = cand_anc[i][d];
+                    }
+                    cand_anc[i][depth] = (int32_t)b;
+                } else {
+                    /* Exceeded MAX_BRANCHES unique prefixes: leave unscored rather than fabricating a bonus. */
+                    active_mask[i] = 0;
+                }
             }
-            if (bidx >= 0) {
-                const float* hb = g_st.branch_h + (size_t)bidx * H;
-                float lp1 = token_logit(&g_st, hb, t1) - branch_lse1[bidx];
-                raw_scores[i] = lp0 + lp1;
-            } else {
-                /* Tail candidate outside top-6 branches: fallback to step-0 log prob */
-                raw_scores[i] = lp0 - 4.0f;
+
+            if (num_branches == 0) break;
+
+            float branch_lse[MAX_BRANCHES];
+            int save_kv = (step + 1u < primary_len) ? 1 : 0;
+            forward_tree_step(&g_st, branch_tids, branch_anc, depth, num_branches, g_st.cached_len, save_kv);
+            compute_lse_batch(&g_st, g_st.branch_h, num_branches, branch_lse);
+
+            for (int i = 0; i < eval_n; i++) {
+                if (!active_mask[i]) continue;
+                uint32_t b = (uint32_t)cand_anc[i][depth];
+                const float* hb = g_st.branch_h + (size_t)b * H;
+                raw_scores[i] += token_logit(&g_st, hb, cand_ids[i][step]) - branch_lse[b];
             }
-            scored_mask[i] = 1;
+        }
+
+        for (int i = 0; i < eval_n; i++) {
+            if (active_mask[i]) {
+                scored_mask[i] = 1;
+            }
         }
     }
 
