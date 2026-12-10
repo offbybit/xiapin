@@ -36,7 +36,7 @@ type ShuangpinScheme struct {
 
 type KeymapConfig struct {
 	PageSize              int           `json:"page_size"`                // default 5 (1..10)
-	ToggleCNEN            []string      `json:"toggle_cn_en"`             // default ["Shift_L", "Ctrl+Space"]
+	ToggleCNEN            []string      `json:"toggle_cn_en"`             // default ["Shift_L", "Shift_R", "Ctrl+Space"]
 	TogglePunc            string        `json:"toggle_punc"`              // default "Ctrl+."
 	ToggleFullWidth       string        `json:"toggle_full_width"`        // default ""
 	PrevPageKeys          []string      `json:"prev_page_keys"`           // default ["minus", "Up", "Page_Up"]
@@ -102,10 +102,11 @@ type RerankerConfig struct {
 }
 
 type PredictConfig struct {
-	Enabled       bool   `json:"enabled"`         // default false; show AI next-word candidates after commit
-	MaxCandidates int    `json:"max_candidates"`  // default 14 (2 pages of 7)
-	CommitOnSpace bool   `json:"commit_on_space"` // default true (Space commits highlighted prediction; Esc closes popup)
-	Icon          string `json:"icon"`            // default "✦" (compact 1-glyph indicator, smaller than tray icon)
+	Enabled        bool   `json:"enabled"`         // default false; show AI next-word candidates after commit
+	MaxCandidates  int    `json:"max_candidates"`  // default 4
+	CommitOnSpace  bool   `json:"commit_on_space"` // default true (Space commits highlighted prediction; Esc closes popup)
+	SelectModifier string `json:"select_modifier"` // default "alt" ("alt" = Alt+1..N, "ctrl" = Ctrl+1..N, "none" = bare 1..N)
+	Icon           string `json:"icon"`            // default "✦" (compact 1-glyph indicator, smaller than tray icon)
 }
 
 type PathsConfig struct {
@@ -485,7 +486,7 @@ func DefaultConfig() Config {
 		Scheme: scheme,
 		Keymap: KeymapConfig{
 			PageSize:              5,
-			ToggleCNEN:            []string{"Shift_L", "Ctrl+Space"},
+			ToggleCNEN:            []string{"Shift_L", "Shift_R", "Ctrl+Space"},
 			TogglePunc:            "Ctrl+.",
 			ToggleFullWidth:       "",
 			PrevPageKeys:          []string{"minus", "Up", "Page_Up"},
@@ -529,10 +530,11 @@ func DefaultConfig() Config {
 			CooldownMs:   2000,
 		},
 		Predict: PredictConfig{
-			Enabled:       false,
-			MaxCandidates: 4,
-			CommitOnSpace: true,
-			Icon:          "✦",
+			Enabled:        false,
+			MaxCandidates:  4,
+			CommitOnSpace:  true,
+			SelectModifier: "alt",
+			Icon:           "✦",
 		},
 		Paths: PathsConfig{
 			DictPath:   filepath.Join(home, ".local", "share", "xiapin", "shuangpin.dict"),
@@ -659,6 +661,7 @@ func LoadConfig(path string) (Config, error) {
 	} else if cfg.Predict.MaxCandidates > 32 {
 		cfg.Predict.MaxCandidates = 32
 	}
+	cfg.Predict.SelectModifier = NormalizePredictSelectModifier(cfg.Predict.SelectModifier)
 	if cfg.Predict.Icon == "" {
 		cfg.Predict.Icon = "✦"
 	}
@@ -666,9 +669,21 @@ func LoadConfig(path string) (Config, error) {
 	return cfg, nil
 }
 
+// NormalizePredictSelectModifier normalizes predict.select_modifier to "alt", "ctrl", or "none" (default "alt").
+func NormalizePredictSelectModifier(s string) string {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "ctrl", "control":
+		return "ctrl"
+	case "none", "direct":
+		return "none"
+	default:
+		return "alt"
+	}
+}
+
 // SaveMenuConfig atomically updates menu-editable settings (keymap.page_size and predict.*)
 // in the JSON config file at path while preserving all other user settings.
-func SaveMenuConfig(path string, pageSize *int, enabled *bool, commitOnSpace *bool, maxCandidates *int) error {
+func SaveMenuConfig(path string, pageSize *int, enabled *bool, commitOnSpace *bool, maxCandidates *int, selectModifier *string) error {
 	path = expandHome(strings.TrimSpace(path))
 	if path == "" {
 		return fmt.Errorf("config: empty path")
@@ -696,7 +711,7 @@ func SaveMenuConfig(path string, pageSize *int, enabled *bool, commitOnSpace *bo
 		root["keymap"] = km
 	}
 
-	if enabled != nil || commitOnSpace != nil || maxCandidates != nil {
+	if enabled != nil || commitOnSpace != nil || maxCandidates != nil || selectModifier != nil {
 		pred, ok := root["predict"].(map[string]any)
 		if !ok || pred == nil {
 			pred = make(map[string]any)
@@ -715,6 +730,9 @@ func SaveMenuConfig(path string, pageSize *int, enabled *bool, commitOnSpace *bo
 				mc = 32
 			}
 			pred["max_candidates"] = mc
+		}
+		if selectModifier != nil {
+			pred["select_modifier"] = NormalizePredictSelectModifier(*selectModifier)
 		}
 		root["predict"] = pred
 	}
@@ -759,7 +777,7 @@ func SaveMenuConfig(path string, pageSize *int, enabled *bool, commitOnSpace *bo
 // while preserving all other user settings. If commitOnSpace or maxCandidates is nil, the
 // existing value in the file (or default) is kept untouched.
 func SavePredictConfig(path string, enabled bool, commitOnSpace *bool, maxCandidates *int) error {
-	return SaveMenuConfig(path, nil, &enabled, commitOnSpace, maxCandidates)
+	return SaveMenuConfig(path, nil, &enabled, commitOnSpace, maxCandidates, nil)
 }
 
 // DefaultPunctuationMap returns the Chinese punctuation mapping extracted from

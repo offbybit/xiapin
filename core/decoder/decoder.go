@@ -15,6 +15,7 @@ const (
 	defaultBeamWidth     = 16
 	defaultMaxWordLen    = 8
 	maxSyllKeyCacheSize  = 4096
+	dictFlagExtended     = uint8(1 << 0)
 	dictFlagRareReading  = uint8(1 << 1)
 )
 
@@ -474,7 +475,11 @@ func (d *Decoder) expandLatticeDFS(
 			if dict != nil {
 				d.dictBuf = dict.LookupExact(syllSlice, limit, d.dictBuf[:0])
 				for _, de := range d.dictBuf {
-					d.addLatticeEdge(startPos, e.End, de.Text, de.WordID, de.SyllCount, float64(de.LogProb), 0, false, SourceDict, false, false, (de.Flags&dictFlagRareReading) != 0, "", syllNames, syllSlice)
+					lp := float64(de.LogProb)
+					if (de.Flags & dictFlagExtended) != 0 {
+						lp -= 3.0
+					}
+					d.addLatticeEdge(startPos, e.End, de.Text, de.WordID, de.SyllCount, lp, 0, false, SourceDict, false, false, (de.Flags&dictFlagRareReading) != 0, "", syllNames, syllSlice)
 				}
 			}
 
@@ -482,6 +487,9 @@ func (d *Decoder) expandLatticeDFS(
 				key := d.formatKeyUnsafe(syllNames)
 				d.userBuf = user.Lookup(key, limit, d.userBuf[:0])
 				for _, ue := range d.userBuf {
+					if depth == 0 && utf8.RuneCountInString(ue.Text) != 1 {
+						continue
+					}
 					wid, logP := resolveUserEntryScore(ue, dict)
 					d.addLatticeEdge(startPos, e.End, ue.Text, wid, uint8(depth+1), logP, ue.Freq, ue.IsPhrase, SourceUser, false, false, false, ue.SyllableKey, syllNames, syllSlice)
 				}
@@ -751,7 +759,29 @@ func (d *Decoder) scoreTransition(
 	node.bigramScore += bigramDelta
 	node.userScore += le.userDelta
 	node.lenPenalty += le.lenDelta
-	node.exactBonus += le.bonusDelta
+	if prev != nil {
+		// Do not reward splitting into multiple single-word segments with extra ExactMatchBonus.
+		if !le.isPartial {
+			// ExactMatchBonus is only awarded once per full path (on the first segment).
+		} else {
+			node.exactBonus += le.bonusDelta
+		}
+		// Penalize synthetic 1+1 single-char splices (e.g. 是+时, 的+地) and strongly penalize
+		// stuttering repeats (e.g. 是+是, 不+不, 的+的); legitimate Chinese words & AA reduplications
+		// (试试, 看看, 好好, 步步, 时时...) are single SourceDict edges.
+		if le.syllCount == 1 && prev.edgeIdx >= 0 {
+			prevLe := &d.lattice[prev.edgeIdx]
+			if prevLe.syllCount == 1 {
+				if prevLe.text == le.text {
+					node.lenPenalty -= 8.0
+				} else {
+					node.lenPenalty -= 3.5
+				}
+			}
+		}
+	} else {
+		node.exactBonus += le.bonusDelta
+	}
 	node.score = node.lmScore + node.bigramScore + node.userScore + node.lenPenalty + node.exactBonus
 	node.lastWordID = le.wordID
 	node.wordCount++
@@ -921,6 +951,46 @@ func (d *Decoder) sortAndTruncateCandidates(fullLen int) {
 		}
 		return
 	}
+	hasExactFullPath := false
+	hasWhole2Char := false
+	for i := 0; i < m; i++ {
+		if d.candSpan[i] == fullLen && d.candBuf[i].Source != SourcePrefix {
+			hasExactFullPath = true
+			if d.candBuf[i].Length == 2 && (d.candBuf[i].Source == SourceDict || d.candBuf[i].Source == SourceUser) {
+				hasWhole2Char = true
+			}
+		}
+	}
+	// When complete Shuangpin syllables cover the full input (e.g. 2 keys = 1 char "ng",
+	// 4 keys = 2 chars "nihk"/"udpn"), compact out misaligned partial-key SourcePrefix candidates
+	// (e.g. 2-char "你个" on 1-char "ng", or 3-char "你敞开"/"是墩南" on 2-char "nihk"/"udpn").
+	if hasExactFullPath {
+		w := 0
+		for i := 0; i < m; i++ {
+			if d.candBuf[i].Source == SourcePrefix {
+				continue
+			}
+			if w != i {
+				d.candBuf[w] = d.candBuf[i]
+				d.metaBuf[w] = d.metaBuf[i]
+				d.candSpan[w] = d.candSpan[i]
+				d.candFlags[w] = d.candFlags[i]
+			}
+			w++
+		}
+		d.candBuf = d.candBuf[:w]
+		d.metaBuf = d.metaBuf[:w]
+		d.candSpan = d.candSpan[:w]
+		d.candFlags = d.candFlags[:w]
+		m = w
+		if m <= 1 {
+			if m == 1 && d.cfg.MaxCandidates < 1 {
+				d.candBuf = d.candBuf[:0]
+				d.metaBuf = d.metaBuf[:0]
+			}
+			return
+		}
+	}
 	d.candRank = d.candRank[:0]
 	for i := 0; i < m; i++ {
 		d.candRank = append(d.candRank, i)
@@ -933,6 +1003,26 @@ func (d *Decoder) sortAndTruncateCandidates(fullLen int) {
 				return -1
 			}
 			return 1
+		}
+		if hasWhole2Char && fullA && fullB {
+			tier := func(c Candidate) int {
+				switch c.Source {
+				case SourceDict, SourceUser:
+					return 0
+				case SourceSentence:
+					return 1
+				default: // SourcePrefix
+					return 2
+				}
+			}
+			tA := tier(d.candBuf[a])
+			tB := tier(d.candBuf[b])
+			if tA != tB {
+				if tA < tB {
+					return -1
+				}
+				return 1
+			}
 		}
 		if d.candBuf[a].Score > d.candBuf[b].Score {
 			return -1

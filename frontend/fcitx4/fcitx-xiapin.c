@@ -28,6 +28,7 @@ typedef struct _FcitxXiaPinConfig {
     boolean predictEnabled;
     boolean commitOnSpace;
     int maxCandidates;
+    int selectModifier;
 } FcitxXiaPinConfig;
 
 CONFIG_BINDING_BEGIN(FcitxXiaPinConfig)
@@ -35,6 +36,7 @@ CONFIG_BINDING_REGISTER("General", "PageSize", pageSize)
 CONFIG_BINDING_REGISTER("Predict", "Enabled", predictEnabled)
 CONFIG_BINDING_REGISTER("Predict", "CommitOnSpace", commitOnSpace)
 CONFIG_BINDING_REGISTER("Predict", "MaxCandidates", maxCandidates)
+CONFIG_BINDING_REGISTER("Predict", "SelectModifier", selectModifier)
 CONFIG_BINDING_END()
 
 CONFIG_DESC_DEFINE(get_xiapin_config_desc, "fcitx-xiapin.desc")
@@ -43,7 +45,22 @@ typedef struct _FcitxXiaPin {
     FcitxInstance* owner;
     uint64_t handle;
     int ui_visible;
+    int last_mode;
 } FcitxXiaPin;
+
+static void sync_mode_status(FcitxXiaPin* spp) {
+    if (!spp || spp->handle == 0) {
+        return;
+    }
+    int mode = spp_engine_get_mode(spp->handle);
+    spp->last_mode = mode;
+    if (mode == SPP_MODE_CHINESE) {
+        FcitxUISetStatusString(spp->owner, "xiapin-mode", "中", "中文模式 (Shift 切换中/英)");
+    } else {
+        FcitxUISetStatusString(spp->owner, "xiapin-mode", "英", "英文模式 (Shift 切换中/英)");
+    }
+    FcitxUIRefreshStatus(spp->owner, "xiapin-mode");
+}
 
 static void sync_fcitx_config_if_newer(FcitxXiaPin* spp) {
     if (!spp || spp->handle == 0) {
@@ -86,6 +103,13 @@ static void sync_fcitx_config_if_newer(FcitxXiaPin* spp) {
                 cfg.commitOnSpace ? 1 : 0,
                 cfg.maxCandidates
             );
+            const char* selMod = "alt";
+            if (cfg.selectModifier == 1) {
+                selMod = "ctrl";
+            } else if (cfg.selectModifier == 2) {
+                selMod = "none";
+            }
+            spp_engine_set_predict_select_modifier(spp->handle, selMod);
             FcitxConfigFree((FcitxGenericConfig*)&cfg);
         }
     }
@@ -179,7 +203,7 @@ static void sync_ui_from_engine(FcitxXiaPin* spp) {
         FcitxInputStateSetIsInRemind(input, true);
         FcitxInputStateSetShowCursor(input, false);
         if (alen > 0) {
-            FcitxMessagesAddMessageAtLast(auxUp, MSG_TIPS, "%s", aux);
+            FcitxMessagesAddMessageAtLast(auxUp, MSG_USERPHR, "%s", aux);
         }
     } else {
         FcitxInputStateSetIsInRemind(input, false);
@@ -212,7 +236,16 @@ static void sync_ui_from_engine(FcitxXiaPin* spp) {
         cw.owner = spp;
         cw.priv = idxPtr;
         cw.strWord = strdup(cbuf);
-        cw.wordType = (i == cursorIdx) ? MSG_FIRSTCAND : MSG_OTHER;
+        int kind = spp_engine_get_page_candidate_kind(spp->handle, i);
+        if (kind == SPP_CAND_KIND_AI_PREDICT) {
+            cw.wordType = (i == cursorIdx) ? MSG_FIRSTCAND : MSG_USERPHR;
+        } else if (kind == SPP_CAND_KIND_AI_RERANKED) {
+            cw.wordType = (i == cursorIdx) ? MSG_FIRSTCAND : MSG_USERPHR;
+            cw.strExtra = strdup("✦");
+            cw.extraType = MSG_USERPHR;
+        } else {
+            cw.wordType = (i == cursorIdx) ? MSG_FIRSTCAND : MSG_OTHER;
+        }
         FcitxCandidateWordAppend(candList, &cw);
     }
 
@@ -220,8 +253,13 @@ static void sync_ui_from_engine(FcitxXiaPin* spp) {
     FcitxUIUpdateInputWindow(spp->owner);
 }
 
-static INPUT_RETURN_VALUE apply_action(FcitxXiaPin* spp, int action) {
+static INPUT_RETURN_VALUE apply_action_ex(FcitxXiaPin* spp, int action, int is_release) {
     int activeUI = spp_engine_is_composing(spp->handle) || (spp_engine_get_page_candidate_count(spp->handle) > 0);
+    int curMode = spp_engine_get_mode(spp->handle);
+    int modeChanged = (curMode != spp->last_mode);
+    if (modeChanged) {
+        sync_mode_status(spp);
+    }
     if (action == SPP_ACTION_COMMIT) {
         char commitBuf[1024];
         int clen = spp_engine_copy_commit_text(spp->handle, commitBuf, (int)sizeof(commitBuf));
@@ -235,6 +273,24 @@ static INPUT_RETURN_VALUE apply_action(FcitxXiaPin* spp, int action) {
             clear_ui(spp);
             FcitxUIUpdateInputWindow(spp->owner);
         }
+        if (is_release) {
+            return (INPUT_RETURN_VALUE)(IRV_FLAG_FORWARD_KEY | IRV_FLAG_UPDATE_INPUT_WINDOW);
+        }
+        return IRV_DISPLAY_MESSAGE;
+    }
+    if (action == SPP_ACTION_MODE_CHANGED) {
+        if (!modeChanged) {
+            sync_mode_status(spp);
+        }
+        if (activeUI) {
+            sync_ui_from_engine(spp);
+        } else if (spp->ui_visible) {
+            clear_ui(spp);
+            FcitxUIUpdateInputWindow(spp->owner);
+        }
+        if (is_release) {
+            return (INPUT_RETURN_VALUE)(IRV_FLAG_FORWARD_KEY | IRV_FLAG_UPDATE_INPUT_WINDOW);
+        }
         return IRV_DISPLAY_MESSAGE;
     }
     if (action == SPP_ACTION_UPDATE) {
@@ -247,6 +303,9 @@ static INPUT_RETURN_VALUE apply_action(FcitxXiaPin* spp, int action) {
         return IRV_DISPLAY_MESSAGE;
     }
     if (action == SPP_ACTION_NONE) {
+        if (is_release) {
+            return IRV_TO_PROCESS;
+        }
         return IRV_DO_NOTHING;
     }
     if (spp->ui_visible && !activeUI) {
@@ -254,6 +313,10 @@ static INPUT_RETURN_VALUE apply_action(FcitxXiaPin* spp, int action) {
         FcitxUIUpdateInputWindow(spp->owner);
     }
     return IRV_TO_PROCESS;
+}
+
+static INPUT_RETURN_VALUE apply_action(FcitxXiaPin* spp, int action) {
+    return apply_action_ex(spp, action, 0);
 }
 
 static INPUT_RETURN_VALUE spp_get_cand_word(void* arg, FcitxCandidateWord* candWord) {
@@ -285,11 +348,38 @@ static boolean spp_get_predict_cb(void* arg) {
     return spp_engine_get_predict_enabled(spp->handle) != 0;
 }
 
+static void spp_toggle_mode_cb(void* arg) {
+    FcitxXiaPin* spp = (FcitxXiaPin*)arg;
+    if (!spp || spp->handle == 0) {
+        return;
+    }
+    int act = spp_engine_toggle_mode(spp->handle);
+    (void)apply_action_ex(spp, act, 0);
+}
+
+static boolean spp_get_mode_cb(void* arg) {
+    FcitxXiaPin* spp = (FcitxXiaPin*)arg;
+    if (!spp || spp->handle == 0) {
+        return true;
+    }
+    return spp_engine_get_mode(spp->handle) == SPP_MODE_CHINESE;
+}
+
+static const char* spp_get_sub_mode_name_cb(void* arg) {
+    FcitxXiaPin* spp = (FcitxXiaPin*)arg;
+    if (!spp || spp->handle == 0) {
+        return "中";
+    }
+    return (spp_engine_get_mode(spp->handle) == SPP_MODE_CHINESE) ? "中" : "英";
+}
+
 static boolean spp_init_cb(void* arg) {
     FcitxXiaPin* spp = (FcitxXiaPin*)arg;
     FcitxInstanceSetContext(spp->owner, CONTEXT_IM_KEYBOARD_LAYOUT, "us");
     FcitxInputState* input = FcitxInstanceGetInputState(spp->owner);
     FcitxInputStateSetIsDoInputOnly(input, true);
+    FcitxUISetStatusVisable(spp->owner, "xiapin-mode", true);
+    sync_mode_status(spp);
     FcitxUISetStatusVisable(spp->owner, "xiapin-predict", true);
     FcitxUIRefreshStatus(spp->owner, "xiapin-predict");
     spp_engine_focus_in(spp->handle, "fcitx4");
@@ -302,6 +392,7 @@ static void spp_on_close_cb(void* arg, FcitxIMCloseEventType event) {
         return;
     }
     if (event == CET_SwitchIM) {
+        FcitxUISetStatusVisable(spp->owner, "xiapin-mode", false);
         FcitxUISetStatusVisable(spp->owner, "xiapin-predict", false);
     }
 }
@@ -320,6 +411,16 @@ static INPUT_RETURN_VALUE spp_do_input_cb(void* arg, FcitxKeySym sym, unsigned i
     uint32_t mods = translate_fcitx4_mods(state);
     int act = spp_engine_process_key(spp->handle, (uint32_t)sym, 0, mods);
     return apply_action(spp, act);
+}
+
+static INPUT_RETURN_VALUE spp_do_release_input_cb(void* arg, FcitxKeySym sym, unsigned int state) {
+    FcitxXiaPin* spp = (FcitxXiaPin*)arg;
+    if (!spp || spp->handle == 0) {
+        return IRV_TO_PROCESS;
+    }
+    uint32_t mods = translate_fcitx4_mods(state) | SPP_MOD_RELEASE;
+    int act = spp_engine_process_key(spp->handle, (uint32_t)sym, 0, mods);
+    return apply_action_ex(spp, act, 1);
 }
 
 static INPUT_RETURN_VALUE spp_get_cand_words_cb(void* arg) {
@@ -358,8 +459,20 @@ static void* spp_create(FcitxInstance* instance) {
     FcitxXiaPin* spp = (FcitxXiaPin*)fcitx_utils_malloc0(sizeof(FcitxXiaPin));
     spp->owner = instance;
     spp->handle = handle;
+    spp->last_mode = spp_engine_get_mode(handle);
 
     sync_fcitx_config_if_newer(spp);
+
+    FcitxUIRegisterStatus(
+        instance,
+        spp,
+        "xiapin-mode",
+        "中",
+        "中文模式 (Shift 切换中/英)",
+        spp_toggle_mode_cb,
+        spp_get_mode_cb
+    );
+    FcitxUISetStatusVisable(instance, "xiapin-mode", false);
 
     FcitxUIRegisterStatus(
         instance,
@@ -377,10 +490,12 @@ static void* spp_create(FcitxInstance* instance) {
     iface.Init = spp_init_cb;
     iface.ResetIM = spp_reset_cb;
     iface.DoInput = spp_do_input_cb;
+    iface.DoReleaseInput = spp_do_release_input_cb;
     iface.GetCandWords = spp_get_cand_words_cb;
     iface.Save = spp_save_cb;
     iface.ReloadConfig = spp_reload_config_cb;
     iface.OnClose = spp_on_close_cb;
+    iface.GetSubModeName = spp_get_sub_mode_name_cb;
 
     FcitxInstanceRegisterIMv2(
         instance,

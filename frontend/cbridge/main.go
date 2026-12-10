@@ -159,6 +159,8 @@ func actionTypeToC(t core.ActionType) C.int {
 		return 2
 	case core.ActionForward:
 		return 3
+	case core.ActionModeChanged:
+		return 4
 	default:
 		return 0
 	}
@@ -334,13 +336,45 @@ func spp_engine_destroy(handle C.uint64_t) {
 	slot.mu.Unlock()
 }
 
+const (
+	cModShift   uint32 = 1 << 0
+	cModLock    uint32 = 1 << 1
+	cModControl uint32 = 1 << 2
+	cModAlt     uint32 = 1 << 3
+	cModSuper   uint32 = 1 << 4
+	cModRelease uint32 = 1 << 5
+)
+
+func translateCMods(cmods uint32) uint32 {
+	var mods uint32
+	if (cmods & cModShift) != 0 {
+		mods |= core.ModShift
+	}
+	if (cmods & cModLock) != 0 {
+		mods |= core.ModLock
+	}
+	if (cmods & cModControl) != 0 {
+		mods |= core.ModControl
+	}
+	if (cmods & cModAlt) != 0 {
+		mods |= core.ModAlt
+	}
+	if (cmods & cModSuper) != 0 {
+		mods |= core.ModSuper
+	}
+	if (cmods & cModRelease) != 0 {
+		mods |= core.ModRelease
+	}
+	return mods
+}
+
 //export spp_engine_process_key
 func spp_engine_process_key(handle C.uint64_t, keyval C.uint32_t, keycode C.uint32_t, modifiers C.uint32_t) C.int {
 	slot := getSlot(uint64(handle))
 	if slot == nil {
 		return 3 // forward
 	}
-	mods := uint32(modifiers)
+	mods := translateCMods(uint32(modifiers))
 	ev := core.KeyEvent{
 		Keyval:    uint32(keyval),
 		Keycode:   uint32(keycode),
@@ -539,7 +573,37 @@ func applyPredictOptions(handle uint64, enabled bool, commitOnSpace *bool, maxCa
 		return -1
 	}
 	if cfgPath != "" {
-		_ = config.SavePredictConfig(cfgPath, cfg.Predict.Enabled, commitOnSpace, maxCandidates)
+		_ = config.SaveMenuConfig(cfgPath, nil, &cfg.Predict.Enabled, commitOnSpace, maxCandidates, nil)
+	}
+	return 0
+}
+
+//export spp_engine_set_predict_select_modifier
+func spp_engine_set_predict_select_modifier(handle C.uint64_t, modifier *C.char) C.int {
+	slot := getSlot(uint64(handle))
+	if slot == nil {
+		return -1
+	}
+	norm := config.NormalizePredictSelectModifier(goStringOrEmpty(modifier))
+	globalMu.Lock()
+	cfg := globalCfg
+	cfgPath := cfg.Paths.ConfigPath
+	cfg.Predict.SelectModifier = norm
+	globalCfg = cfg
+	globalMu.Unlock()
+
+	slot.mu.Lock()
+	if slot.eng == nil {
+		slot.mu.Unlock()
+		return -1
+	}
+	err := slot.eng.ReloadConfig(cfg)
+	slot.mu.Unlock()
+	if err != nil {
+		return -1
+	}
+	if cfgPath != "" {
+		_ = config.SaveMenuConfig(cfgPath, nil, nil, nil, nil, &norm)
 	}
 	return 0
 }
@@ -597,7 +661,7 @@ func spp_engine_set_page_size(handle C.uint64_t, pageSize C.int) C.int {
 		return -1
 	}
 	if cfgPath != "" {
-		_ = config.SaveMenuConfig(cfgPath, &ps, nil, nil, nil)
+		_ = config.SaveMenuConfig(cfgPath, &ps, nil, nil, nil, nil)
 	}
 	return 0
 }
@@ -632,6 +696,21 @@ func spp_engine_get_mode(handle C.uint64_t) C.int {
 		return 0
 	}
 	return C.int(slot.eng.State().Mode)
+}
+
+//export spp_engine_toggle_mode
+func spp_engine_toggle_mode(handle C.uint64_t) C.int {
+	slot := getSlot(uint64(handle))
+	if slot == nil {
+		return 0
+	}
+	slot.mu.Lock()
+	defer slot.mu.Unlock()
+	if slot.eng == nil {
+		return 0
+	}
+	slot.lastAct = slot.eng.ToggleMode()
+	return actionTypeToC(slot.lastAct.Type)
 }
 
 //export spp_engine_get_punc
@@ -809,6 +888,33 @@ func spp_engine_copy_page_candidate(handle C.uint64_t, idxInPage C.int, buf *C.c
 		return copyToCString("", buf, int(bufCap))
 	}
 	return copyToCString(cands[abs].Text, buf, int(bufCap))
+}
+
+//export spp_engine_get_page_candidate_kind
+func spp_engine_get_page_candidate_kind(handle C.uint64_t, idxInPage C.int) C.int {
+	slot := getSlot(uint64(handle))
+	if slot == nil {
+		return 0
+	}
+	slot.mu.Lock()
+	defer slot.mu.Unlock()
+	cands := slot.lastAct.Candidates
+	ps := slot.pageSize
+	if ps < 1 {
+		ps = 5
+	}
+	abs := slot.lastAct.PageIndex*ps + int(idxInPage)
+	if abs < 0 || abs >= len(cands) {
+		return 0
+	}
+	c := cands[abs]
+	if c.Source == core.SourcePredict {
+		return 2 // SPP_CAND_KIND_AI_PREDICT
+	}
+	if c.AIPromoted {
+		return 1 // SPP_CAND_KIND_AI_RERANKED
+	}
+	return 0 // SPP_CAND_KIND_NORMAL
 }
 
 func main() {}

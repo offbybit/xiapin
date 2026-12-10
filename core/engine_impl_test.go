@@ -323,6 +323,25 @@ func TestEngineShiftLSingleTapAndCtrlSpaceToggle(t *testing.T) {
 	if ctrlSpace.Type != ActionModeChanged || !ctrlSpace.Handled || ctrlSpace.Mode != ModeChinese {
 		t.Fatalf("Ctrl+Space = %+v, want ModeChinese", ctrlSpace)
 	}
+
+	// 4. Shift_R single-tap toggles Chinese <-> English
+	pressR := eng.ProcessKey(KeyEvent{Keyval: 0xFFE2, Name: "Shift_R"})
+	if pressR.Handled || pressR.Type != ActionForward {
+		t.Fatalf("Shift_R press should forward, got %+v", pressR)
+	}
+	relR := eng.ProcessKey(KeyEvent{Keyval: 0xFFE2, Modifiers: ModShift | ModRelease, IsRelease: true})
+	if relR.Type != ActionModeChanged || !relR.Handled || relR.Mode != ModeEnglish {
+		t.Fatalf("Shift_R release = %+v, want ModeEnglish", relR)
+	}
+
+	// 5. Pressing both Shift_L and Shift_R cancels single-tap toggle
+	eng.ProcessKey(KeyEvent{Keyval: 0xFFE1, Name: "Shift_L"})
+	eng.ProcessKey(KeyEvent{Keyval: 0xFFE2, Name: "Shift_R", Modifiers: ModShift})
+	relBothR := eng.ProcessKey(KeyEvent{Keyval: 0xFFE2, Modifiers: ModShift | ModRelease, IsRelease: true})
+	relBothL := eng.ProcessKey(KeyEvent{Keyval: 0xFFE1, Modifiers: ModShift | ModRelease, IsRelease: true})
+	if relBothR.Handled || relBothL.Handled || eng.State().Mode != ModeEnglish {
+		t.Fatalf("Shift_L+Shift_R should not toggle, got mode=%v relR=%+v relL=%+v", eng.State().Mode, relBothR, relBothL)
+	}
 }
 
 func TestEnginePunctuationPairedQuotesAndHalfAfterNumber(t *testing.T) {
@@ -1127,16 +1146,38 @@ func TestEngineNextWordPredictionWorkflow(t *testing.T) {
 		t.Fatalf("expected SourcePredict, got %v", commitAct.Candidates[0].Source)
 	}
 
-	// 2. Press '1' (existing shortcut) -> commits "意思" and refreshes predictions for "不好意思".
-	selAct := eng.ProcessKey(KeyEvent{Keyval: '1', Char: '1'})
+	// 2. Default select_modifier ("alt"): Alt+1 commits "意思" and refreshes predictions for "不好意思".
+	selAct := eng.ProcessKey(KeyEvent{Keyval: '1', Char: '1', Modifiers: ModAlt})
 	if selAct.Type != ActionCommit || selAct.CommitText != "意思" {
-		t.Fatalf("expected commit 意思, got %+v", selAct)
+		t.Fatalf("expected Alt+1 to commit 意思, got %+v", selAct)
 	}
 	if len(selAct.Candidates) == 0 || selAct.Candidates[0].Text != "啊" {
 		t.Fatalf("expected refreshed prediction 啊 after 不好意思, got %+v", selAct.Candidates)
 	}
 
-	// 3. Press Esc -> closes floating prediction popup without forwarding Esc.
+	// 2b. Bare digit '1' while predicting in default "alt" mode must close popup and forward '1' for typing numbers.
+	numAct := eng.ProcessKey(KeyEvent{Keyval: '1', Char: '1'})
+	if numAct.Type != ActionForward || len(numAct.Candidates) != 0 || numAct.AuxText != "" {
+		t.Fatalf("expected bare digit '1' to dismiss predictions and forward, got %+v", numAct)
+	}
+
+	// 2c. Re-enter prediction mode; Alt+5 (out of 3-item range) must forward untouched; '-' on 1-page popup must forward.
+	_ = eng.Reset()
+	_ = typeASCII(eng, "buhk")
+	_ = eng.ProcessKey(KeyEvent{Keyval: ' ', Char: ' ', Name: "space"})
+	alt5Act := eng.ProcessKey(KeyEvent{Keyval: '5', Char: '5', Modifiers: ModAlt})
+	if alt5Act.Type != ActionForward {
+		t.Fatalf("expected out-of-range Alt+5 to forward, got %+v", alt5Act)
+	}
+	minusAct := eng.ProcessKey(KeyEvent{Keyval: '-', Char: '-', Name: "minus"})
+	if minusAct.Type != ActionForward || len(minusAct.Candidates) != 0 {
+		t.Fatalf("expected '-' on 1-page prediction popup to close popup and forward, got %+v", minusAct)
+	}
+
+	// 3. Re-enter prediction mode, then press Esc -> closes floating prediction popup without forwarding Esc.
+	_ = eng.Reset()
+	_ = typeASCII(eng, "buhk")
+	_ = eng.ProcessKey(KeyEvent{Keyval: ' ', Char: ' ', Name: "space"})
 	escAct := eng.ProcessKey(KeyEvent{Keyval: 0xFF1B, Name: "Escape"})
 	if escAct.Type != ActionUpdate || !escAct.Handled || len(escAct.Candidates) != 0 || escAct.AuxText != "" {
 		t.Fatalf("expected Esc to close prediction popup cleanly, got %+v", escAct)
@@ -1221,5 +1262,115 @@ func TestRareReadingNotHijackedByBigramOrReranker(t *testing.T) {
 		if txt == "而" {
 			t.Fatalf("rare-reading candidate 而 should not be sent to text-only reranker, saw %v", rr.seenTexts)
 		}
+	}
+}
+
+func TestUserDBLengthMismatchIgnoredAndPrefixNotRecorded(t *testing.T) {
+	cfg := config.DefaultConfig()
+	ms, ok := config.GetScheme("ms")
+	if !ok {
+		t.Fatal("missing ms scheme")
+	}
+	cfg.Scheme = ms
+
+	d := newMockEngineDict()
+	d.add([]string{"gao"}, "高", 1, -7.9)
+	d.add([]string{"gao", "de"}, "高的", 2, -8.5)
+
+	u := newMockEngineUserDict()
+	// Simulate legacy poisoned userdb entry: 1 syllable "gao" mapped to 2-char "高的" with high freq.
+	u.data["gao"] = []UserEntry{{Text: "高的", SyllableKey: "gao", Freq: 20, IsPhrase: true}}
+
+	eng, err := NewEngine(cfg, EngineDeps{Dict: d, User: u})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	defer eng.Close()
+
+	act := typeASCII(eng, "gk")
+	if len(act.Candidates) == 0 || act.Candidates[0].Text != "高" {
+		t.Fatalf("expected 高 as #1 for gk despite poisoned userdb gao->高的, got %+v", act.Candidates)
+	}
+	for _, c := range act.Candidates {
+		if c.Text == "高的" {
+			t.Fatalf("mismatched userdb entry gao->高的 must not appear for gk, got %+v", act.Candidates)
+		}
+	}
+
+	// Committing a partial-prefix candidate ("g" -> "高的") must NOT pollute userdb.
+	_ = eng.Reset()
+	partAct := typeASCII(eng, "g")
+	prefixIdx := -1
+	for i, c := range partAct.Candidates {
+		if c.Text == "高的" && c.Source == SourcePrefix {
+			prefixIdx = i
+			break
+		}
+	}
+	if prefixIdx >= 0 {
+		_ = eng.SelectAbsolute(prefixIdx)
+		if _, polluted := u.data["g"]; polluted {
+			t.Fatalf("committing SourcePrefix candidate must not record partial key 'g' in userdb: %+v", u.data["g"])
+		}
+	}
+}
+
+type mockTwoCharReranker struct {
+	boost map[string]float64
+}
+
+func (m *mockTwoCharReranker) Name() string { return "mock_two_char" }
+func (m *mockTwoCharReranker) Rerank(ctx stdctx.Context, req reranker.RerankRequest, dst []reranker.RerankScore) ([]reranker.RerankScore, error) {
+	for _, c := range req.Candidates {
+		dst = append(dst, reranker.RerankScore{Index: c.Index, Score: m.boost[c.Text], Confidence: 1.0})
+	}
+	return dst, nil
+}
+
+func TestTwoCharWholeWordBeatsOnePlusOneSpliceAndMarksAIPromoted(t *testing.T) {
+	cfg := config.DefaultConfig()
+	ms, ok := config.GetScheme("ms")
+	if !ok {
+		t.Fatal("missing ms scheme")
+	}
+	cfg.Scheme = ms
+	cfg.Reranker.Enabled = true
+	cfg.Reranker.BaseWeight = 0.75
+	cfg.Reranker.RerankWeight = 1.6
+
+	d := newMockEngineDict()
+	d.add([]string{"wo"}, "我", 1, -5.0)
+	d.add([]string{"shi"}, "是", 2, -5.0)
+	d.add([]string{"shi", "shi"}, "事实", 3, -6.9)
+	d.add([]string{"shi", "shi"}, "试试", 4, -7.2)
+	d.bigram[[2]uint32{1, 2}] = -1.2
+
+	rr := &mockTwoCharReranker{
+		boost: map[string]float64{
+			"是是": 12.0, // synthetic 1+1 splice must NOT beat dict 2-char words
+			"试试": 5.0,  // dict 2-char word promoted from #2 -> #1 by AI
+			"事实": -1.0,
+		},
+	}
+
+	eng, err := NewEngine(cfg, EngineDeps{Dict: d, User: newMockEngineUserDict(), Reranker: rr})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	defer eng.Close()
+
+	eng.SetSurroundingText("我", 1, 1)
+	act := typeASCII(eng, "uiui")
+	if len(act.Candidates) < 2 {
+		t.Fatalf("expected >= 2 candidates for uiui, got %+v", act.Candidates)
+	}
+	if act.Candidates[0].Text != "试试" {
+		t.Fatalf("expected AI-promoted dict word 试试 as #1, got %+v", act.Candidates)
+	}
+	if !act.Candidates[0].AIPromoted {
+		t.Fatalf("expected 试试 to have AIPromoted=true, got %+v", act.Candidates[0])
+	}
+	if act.Candidates[1].Text != "事实" || act.Candidates[1].AIPromoted {
+		t.Fatalf("expected 事实 as #2 with AIPromoted=false, got %+v", act.Candidates[1])
 	}
 }

@@ -22,5 +22,14 @@ Min=1
 Max=32
 Description=联想候选总数（跨翻页）
 
+[Predict/SelectModifier]
+Type=Enum
+DefaultValue=Alt
+EnumCount=3
+Enum0=Alt
+Enum1=Ctrl
+Enum2=None
+Description=联想数字选词修饰键（Alt/Ctrl 时主键盘数字直出）
+
 [DescriptionFile]
 LocaleDomain=fcitx-xiapin

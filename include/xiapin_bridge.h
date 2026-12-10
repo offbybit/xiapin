@@ -8,10 +8,11 @@ extern "C" {
 #endif
 
 /* Action types returned in spp_action_t.action_type */
-#define SPP_ACTION_NONE    0
-#define SPP_ACTION_UPDATE  1
-#define SPP_ACTION_COMMIT  2
-#define SPP_ACTION_FORWARD 3
+#define SPP_ACTION_NONE         0
+#define SPP_ACTION_UPDATE       1
+#define SPP_ACTION_COMMIT       2
+#define SPP_ACTION_FORWARD      3
+#define SPP_ACTION_MODE_CHANGED 4
 
 /* Modifier bitmask matching core.Mod* */
 #define SPP_MOD_SHIFT   (1u << 0)
@@ -26,6 +27,11 @@ extern "C" {
 #define SPP_MODE_ENGLISH 1
 #define SPP_PUNC_CHINESE 0
 #define SPP_PUNC_ENGLISH 1
+
+/* Candidate visual kinds (for color-coding AI-promoted and AI-predicted candidates) */
+#define SPP_CAND_KIND_NORMAL      0
+#define SPP_CAND_KIND_AI_RERANKED 1
+#define SPP_CAND_KIND_AI_PREDICT  2
 
 /*
  * Global runtime lifecycle (loads shared mmap dictionary + userdb + config once).
@@ -62,9 +68,11 @@ int spp_engine_reload_config(uint64_t handle);
 int spp_engine_get_predict_enabled(uint64_t handle);
 int spp_engine_set_predict_enabled(uint64_t handle, int enabled);
 int spp_engine_set_predict_options(uint64_t handle, int enabled, int commit_on_space, int max_candidates);
+int spp_engine_set_predict_select_modifier(uint64_t handle, const char* modifier);
 int spp_engine_set_page_size(uint64_t handle, int page_size);
 int64_t spp_engine_get_config_mtime(uint64_t handle);
 int spp_engine_get_mode(uint64_t handle);
+int spp_engine_toggle_mode(uint64_t handle);
 int spp_engine_get_punc(uint64_t handle);
 int spp_engine_is_composing(uint64_t handle);
 int spp_engine_get_page_size(uint64_t handle);
@@ -82,6 +90,7 @@ int spp_engine_copy_raw_ascii(uint64_t handle, char* buf, int buf_cap);
 int spp_engine_copy_aux_text(uint64_t handle, char* buf, int buf_cap);
 int spp_engine_get_page_candidate_count(uint64_t handle);
 int spp_engine_copy_page_candidate(uint64_t handle, int idx_in_page, char* buf, int buf_cap);
+int spp_engine_get_page_candidate_kind(uint64_t handle, int idx_in_page);
 
 #ifdef __cplusplus
 }

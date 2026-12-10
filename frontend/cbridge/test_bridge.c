@@ -53,6 +53,59 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    /* Shift_L single-tap toggles Chinese -> English */
+    if (spp_engine_get_mode(h) != SPP_MODE_CHINESE) {
+        fprintf(stderr, "expected initial SPP_MODE_CHINESE\n");
+        return 1;
+    }
+    act = spp_engine_process_key(h, 0xFFE1, 0, 0);
+    if (act != SPP_ACTION_FORWARD) {
+        fprintf(stderr, "Shift_L press should forward, got %d\n", act);
+        return 1;
+    }
+    act = spp_engine_process_key(h, 0xFFE1, 0, SPP_MOD_SHIFT | SPP_MOD_RELEASE);
+    if (act != SPP_ACTION_MODE_CHANGED || spp_engine_get_mode(h) != SPP_MODE_ENGLISH) {
+        fprintf(stderr, "Shift_L release should switch to English, got act=%d mode=%d\n", act, spp_engine_get_mode(h));
+        return 1;
+    }
+    /* In English mode, ASCII letters forward directly */
+    act = spp_engine_process_key(h, 'a', 0, 0);
+    if (act != SPP_ACTION_FORWARD) {
+        fprintf(stderr, "English mode 'a' should forward, got %d\n", act);
+        return 1;
+    }
+    /* Shift_R single-tap toggles English -> Chinese */
+    spp_engine_process_key(h, 0xFFE2, 0, 0);
+    act = spp_engine_process_key(h, 0xFFE2, 0, SPP_MOD_SHIFT | SPP_MOD_RELEASE);
+    if (act != SPP_ACTION_MODE_CHANGED || spp_engine_get_mode(h) != SPP_MODE_CHINESE) {
+        fprintf(stderr, "Shift_R release should switch back to Chinese, got act=%d mode=%d\n", act, spp_engine_get_mode(h));
+        return 1;
+    }
+    /* Shift_L + 'A' must not toggle mode */
+    spp_engine_process_key(h, 0xFFE1, 0, 0);
+    spp_engine_process_key(h, 'A', 0, SPP_MOD_SHIFT);
+    act = spp_engine_process_key(h, 0xFFE1, 0, SPP_MOD_SHIFT | SPP_MOD_RELEASE);
+    if (act != SPP_ACTION_NONE || spp_engine_get_mode(h) != SPP_MODE_CHINESE) {
+        fprintf(stderr, "Shift_L+A should not toggle, got act=%d mode=%d\n", act, spp_engine_get_mode(h));
+        return 1;
+    }
+    /* Shift_L while composing commits raw ASCII and switches to English */
+    spp_engine_process_key(h, 'n', 0, 0);
+    spp_engine_process_key(h, 'i', 0, 0);
+    spp_engine_process_key(h, 0xFFE1, 0, 0);
+    act = spp_engine_process_key(h, 0xFFE1, 0, SPP_MOD_SHIFT | SPP_MOD_RELEASE);
+    spp_engine_copy_commit_text(h, committed, sizeof(committed));
+    if (act != SPP_ACTION_COMMIT || strcmp(committed, "ni") != 0 || spp_engine_get_mode(h) != SPP_MODE_ENGLISH) {
+        fprintf(stderr, "Shift_L while composing failed: act=%d text=%s mode=%d\n", act, committed, spp_engine_get_mode(h));
+        return 1;
+    }
+    /* Explicit toggle_mode helper toggles back to Chinese */
+    act = spp_engine_toggle_mode(h);
+    if (act != SPP_ACTION_MODE_CHANGED || spp_engine_get_mode(h) != SPP_MODE_CHINESE) {
+        fprintf(stderr, "spp_engine_toggle_mode failed: act=%d mode=%d\n", act, spp_engine_get_mode(h));
+        return 1;
+    }
+
     spp_engine_destroy(h);
     spp_global_shutdown();
     return 0;

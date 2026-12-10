@@ -100,6 +100,26 @@ func (m *mergedEntry) readingFreq() int {
 	return m.openFreq * 7680 / 9013
 }
 
+// isRenderableDictPhrase filters out CJK Extension A/B/C/D/E/F/G+ archaic ideographs
+// (e.g. U+3400..U+4DBF, U+20000+) that standard Linux CJK fonts render as tofu boxes,
+// while retaining the full CJK Unified Ideographs basic block (U+4E00..U+9FFF, 20,992 chars),
+// Chinese zero '〇' (U+3007), middle dot '·' (U+00B7), and ASCII alphanumerics.
+func isRenderableDictPhrase(phrase string) bool {
+	if phrase == "" {
+		return false
+	}
+	for _, r := range phrase {
+		switch {
+		case r >= 0x4E00 && r <= 0x9FFF:
+		case r == 0x3007 || r == 0x00B7:
+		case (r >= '0' && r <= '9') || (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z'):
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 // Build compiles the binary SHPBIND1 dictionary at opts.OutPath.
 func Build(opts Options) (*BuildSummary, error) {
 	if opts.OutPath == "" {
@@ -109,7 +129,7 @@ func Build(opts Options) (*BuildSummary, error) {
 
 	entries := make(map[string]*mergedEntry, 300000)
 	addEntry := func(phrase string, sylls []string, update func(*mergedEntry)) {
-		if phrase == "" || len(sylls) == 0 {
+		if len(sylls) == 0 || !isRenderableDictPhrase(phrase) {
 			return
 		}
 		key := strings.Join(sylls, " ") + "\x00" + phrase

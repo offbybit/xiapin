@@ -95,6 +95,7 @@ type engineImpl struct {
 	predBuf    []reranker.Prediction
 
 	shiftPressedAlone bool
+	shiftPressedKey   string
 	puncMap           map[byte][2]string
 	puncPairClose     [256]bool
 
@@ -356,7 +357,7 @@ func (e *engineImpl) applyConfigDefaultsAndBindingsLocked() {
 		e.cfg.Keymap.CommitKey = "space"
 	}
 	if len(e.cfg.Keymap.ToggleCNEN) == 0 {
-		e.cfg.Keymap.ToggleCNEN = []string{"Shift_L", "Ctrl+Space"}
+		e.cfg.Keymap.ToggleCNEN = []string{"Shift_L", "Shift_R", "Ctrl+Space"}
 	}
 	if len(e.cfg.Keymap.PrevPageKeys) == 0 {
 		e.cfg.Keymap.PrevPageKeys = []string{"minus", "Up", "Page_Up"}
@@ -388,12 +389,13 @@ func (e *engineImpl) ProcessKey(ev KeyEvent) Action {
 	}
 
 	// Handle Ctrl+5 / reload hotkey outside stateMu for file I/O & backend rebuild.
-	if !nk.isRelease && nk.canonName != "Shift_L" && !isModifierKeyval(nk.keyval) &&
+	if !nk.isRelease && nk.canonName != "Shift_L" && nk.canonName != "Shift_R" && !isModifierKeyval(nk.keyval) &&
 		!matchesAnyBinding(nk, e.toggleCNENBinds) &&
 		!(e.hasTogglePunc && matchesBinding(nk, e.togglePuncBind)) &&
 		!(e.hasToggleWidth && matchesBinding(nk, e.toggleWidthBind)) &&
 		e.hasReloadBind && matchesBinding(nk, e.reloadBind) {
 		e.shiftPressedAlone = false
+		e.shiftPressedKey = ""
 		cfgPath := e.cfg.Paths.ConfigPath
 		e.stateMu.Unlock()
 
@@ -421,20 +423,24 @@ func (e *engineImpl) ProcessKey(ev KeyEvent) Action {
 }
 
 func (e *engineImpl) processKeyLocked(nk normalizedKey) Action {
-	// 1. Shift_L single-tap CN/EN toggle state tracking.
-	if nk.canonName == "Shift_L" {
+	// 1. Shift_L / Shift_R single-tap CN/EN toggle state tracking.
+	if nk.canonName == "Shift_L" || nk.canonName == "Shift_R" {
 		if !nk.isRelease {
-			if (nk.mods & ^(ModShift | ModLock)) == 0 {
+			if (nk.mods&^(ModShift|ModLock)) == 0 && (e.shiftPressedKey == "" || e.shiftPressedKey == nk.canonName) {
 				e.shiftPressedAlone = true
+				e.shiftPressedKey = nk.canonName
 			} else {
 				e.shiftPressedAlone = false
+				e.shiftPressedKey = ""
 			}
 			return e.makeForwardActionLocked()
 		}
 		triggered := e.shiftPressedAlone &&
+			e.shiftPressedKey == nk.canonName &&
 			(nk.mods&^(ModShift|ModRelease|ModLock)) == 0 &&
-			e.hasShiftLSingleTapBinding()
+			e.hasShiftSingleTapBinding(nk.canonName)
 		e.shiftPressedAlone = false
+		e.shiftPressedKey = ""
 		if triggered {
 			return e.toggleModeLocked()
 		}
@@ -446,8 +452,9 @@ func (e *engineImpl) processKeyLocked(nk normalizedKey) Action {
 		return e.makeNoneActionLocked()
 	}
 
-	// Any other key press cancels Shift_L single-tap detection.
+	// Any other key press cancels Shift single-tap detection.
 	e.shiftPressedAlone = false
+	e.shiftPressedKey = ""
 
 	// Ignore pure modifier presses so they don't disturb composition or context.
 	if isModifierKeyval(nk.keyval) {
@@ -469,6 +476,29 @@ func (e *engineImpl) processKeyLocked(nk normalizedKey) Action {
 			return e.deleteSelectedUserWordLocked(-1)
 		}
 		return e.makeForwardActionLocked()
+	}
+
+	// 2b. Modified prediction selection (e.g. Alt+1..N or Ctrl+1..N) so bare digits 0-9 stay free for typing numbers.
+	if e.mode == ModeChinese && e.predicting && !e.isComposing() && len(e.candidates) > 0 && nk.char != 0 && !isNumpadDigit(nk.keyval) {
+		selMod := config.NormalizePredictSelectModifier(e.cfg.Predict.SelectModifier)
+		var wantMod uint32
+		switch selMod {
+		case "alt":
+			wantMod = ModAlt
+		case "ctrl":
+			wantMod = ModControl
+		}
+		if wantMod != 0 && (nk.mods&(ModControl|ModAlt|ModSuper|ModShift)) == wantMod {
+			pageCnt := e.currentPageCountLocked()
+			if pageCnt > len(e.cfg.Keymap.SelectKeys) {
+				pageCnt = len(e.cfg.Keymap.SelectKeys)
+			}
+			for i := 0; i < pageCnt; i++ {
+				if rune(e.cfg.Keymap.SelectKeys[i]) == nk.char {
+					return e.selectCandidateLocked(i)
+				}
+			}
+		}
 	}
 
 	// 3. Pass through any remaining Ctrl/Alt/Super chords.
@@ -610,11 +640,13 @@ func (e *engineImpl) processChineseModeLocked(nk normalizedKey) Action {
 		case keysymPageDown:
 			return e.pageDownLocked()
 		}
-		if matchesAnyBinding(nk, e.prevPageBinds) {
-			return e.pageUpLocked()
-		}
-		if matchesAnyBinding(nk, e.nextPageBinds) {
-			return e.pageDownLocked()
+		if e.isComposing() || len(e.candidates) > e.pageSize {
+			if matchesAnyBinding(nk, e.prevPageBinds) {
+				return e.pageUpLocked()
+			}
+			if matchesAnyBinding(nk, e.nextPageBinds) {
+				return e.pageDownLocked()
+			}
 		}
 	} else if nk.keyval == keysymUp || nk.keyval == keysymDown || nk.keyval == keysymPageUp || nk.keyval == keysymPageDown {
 		e.context.Clear()
@@ -622,15 +654,25 @@ func (e *engineImpl) processChineseModeLocked(nk normalizedKey) Action {
 		return e.makeForwardActionLocked()
 	}
 
-	// Candidate selection keys (e.g. '1'..'7') when composing or showing AI predictions
+	// Candidate selection keys (e.g. '1'..'7') when composing, or in prediction mode when select_modifier == "none".
+	// In default "alt"/"ctrl" prediction mode, bare digits 0-9 fall through to close predictions and type the digit.
 	if e.hasActiveCandidates() && nk.char != 0 && (nk.mods&ModShift) == 0 {
-		selLimit := e.pageSize
-		if selLimit > len(e.cfg.Keymap.SelectKeys) {
-			selLimit = len(e.cfg.Keymap.SelectKeys)
+		allowBareSelect := e.isComposing()
+		if !allowBareSelect && e.predicting && !isNumpadDigit(nk.keyval) && config.NormalizePredictSelectModifier(e.cfg.Predict.SelectModifier) == "none" {
+			allowBareSelect = true
 		}
-		for i := 0; i < selLimit; i++ {
-			if rune(e.cfg.Keymap.SelectKeys[i]) == nk.char {
-				return e.selectCandidateLocked(i)
+		if allowBareSelect {
+			selLimit := e.pageSize
+			if !e.isComposing() {
+				selLimit = e.currentPageCountLocked()
+			}
+			if selLimit > len(e.cfg.Keymap.SelectKeys) {
+				selLimit = len(e.cfg.Keymap.SelectKeys)
+			}
+			for i := 0; i < selLimit; i++ {
+				if rune(e.cfg.Keymap.SelectKeys[i]) == nk.char {
+					return e.selectCandidateLocked(i)
+				}
 			}
 		}
 	}
@@ -978,6 +1020,7 @@ func (e *engineImpl) Reset() Action {
 	e.context.Clear()
 	e.resetAutoPhrase()
 	e.shiftPressedAlone = false
+	e.shiftPressedKey = ""
 	if wasComposing {
 		return e.makeUpdateActionLocked()
 	}
@@ -991,6 +1034,7 @@ func (e *engineImpl) FocusIn(_ string) {
 	e.context.Clear()
 	e.resetAutoPhrase()
 	e.shiftPressedAlone = false
+	e.shiftPressedKey = ""
 }
 
 func (e *engineImpl) FocusOut(_ string) {
@@ -1000,6 +1044,7 @@ func (e *engineImpl) FocusOut(_ string) {
 	e.context.Clear()
 	e.resetAutoPhrase()
 	e.shiftPressedAlone = false
+	e.shiftPressedKey = ""
 }
 
 func (e *engineImpl) SetSurroundingText(text string, cursorPos int, anchorPos int) {
@@ -1512,6 +1557,22 @@ func (e *engineImpl) populatePredictionsLocked() {
 	e.predicting = len(cands) > 0
 }
 
+func isNumpadDigit(keyval uint32) bool {
+	return keyval >= 0xFFB0 && keyval <= 0xFFB9
+}
+
+func (e *engineImpl) currentPageCountLocked() int {
+	start := e.pageIndex * e.pageSize
+	if start < 0 || start >= len(e.candidates) {
+		return 0
+	}
+	rem := len(e.candidates) - start
+	if rem > e.pageSize {
+		return e.pageSize
+	}
+	return rem
+}
+
 func (e *engineImpl) cancelPauseLocked() {
 	if e.hasPauseScheduled && e.pauseScheduler != nil {
 		e.pauseScheduler.Cancel()
@@ -1546,11 +1607,27 @@ func (e *engineImpl) activeCandidate() Candidate {
 	return e.candidates[0]
 }
 
+func isValidCommitSyllableKey(syllKey, text string) bool {
+	if syllKey == "" || text == "" {
+		return false
+	}
+	wantRunes := utf8.RuneCountInString(text)
+	sylls := 0
+	for _, tok := range strings.Fields(syllKey) {
+		// Reject incomplete consonant-only partial keys (e.g. "jin t", "n g")
+		if len(tok) == 1 && tok != "a" && tok != "e" && tok != "o" {
+			return false
+		}
+		sylls++
+	}
+	return sylls == wantRunes
+}
+
 func (e *engineImpl) recordCommit(cand Candidate) {
 	if len(e.deletedLocal) > 0 {
 		delete(e.deletedLocal, cand.SyllableKey+"\x00"+cand.Text)
 	}
-	if e.deps.User != nil && cand.Text != "" && cand.SyllableKey != "" {
+	if e.deps.User != nil && cand.Source != SourcePrefix && isValidCommitSyllableKey(cand.SyllableKey, cand.Text) {
 		_ = e.deps.User.RecordCommit(cand.Text, cand.SyllableKey, cand.Length > 1)
 		if e.cfg.Keymap.AutoCreatePhrase && e.autoPhraseOK && e.prevCommitText != "" && e.prevCommitSyll != "" {
 			combinedRunes := utf8.RuneCountInString(e.prevCommitText) + utf8.RuneCountInString(cand.Text)
@@ -1573,6 +1650,8 @@ func (e *engineImpl) recordCommit(cand Candidate) {
 			e.prevCommitSyll = cand.SyllableKey
 			e.autoPhraseOK = true
 		}
+	} else {
+		e.resetAutoPhrase()
 	}
 	e.context.AppendCommitted(cand.Text)
 }
@@ -1671,17 +1750,34 @@ func (e *engineImpl) redecodeLocked() {
 	}
 }
 
+func hasWholeTwoCharWord(cands []Candidate, topK int, numSegs int) bool {
+	if numSegs != 2 {
+		return false
+	}
+	for i := 0; i < topK && i < len(cands); i++ {
+		c := cands[i]
+		if c.Length == 2 && (c.Source == SourceDict || c.Source == SourceUser) {
+			return true
+		}
+	}
+	return false
+}
+
 func (e *engineImpl) applyRerankerSyncLocked(ctxPrefix string) {
 	topK := e.cfg.Reranker.TopK
 	if topK <= 0 || topK > len(e.candidates) {
 		topK = len(e.candidates)
 	}
+	protectWhole2Char := hasWholeTwoCharWord(e.candidates, topK, len(e.segments))
 	e.rerankCands = e.rerankCands[:0]
 	for i := 0; i < topK; i++ {
 		if i < len(e.candMeta) && e.candMeta[i].RareReading {
 			continue
 		}
 		c := e.candidates[i]
+		if protectWhole2Char && c.Length == 2 && c.Source == SourceSentence {
+			continue
+		}
 		e.rerankCands = append(e.rerankCands, reranker.RerankCandidate{
 			Index:       i,
 			Text:        c.Text,
@@ -1730,6 +1826,8 @@ func (e *engineImpl) applyRerankerSyncLocked(ctxPrefix string) {
 		scores,
 		weights,
 		topK,
+		len(e.rawASCII),
+		protectWhole2Char,
 		e.fusedScores[:0],
 		e.candRank[:0],
 	)
@@ -1750,6 +1848,7 @@ func (e *engineImpl) runPauseRerank(gen uint64) {
 	if topK <= 0 || topK > len(e.candidates) {
 		topK = len(e.candidates)
 	}
+	protectWhole2Char := hasWholeTwoCharWord(e.candidates, topK, len(e.segments))
 	topSyll := e.candidates[0].SyllableKey
 	reqCands := make([]reranker.RerankCandidate, 0, topK)
 	for i := 0; i < topK; i++ {
@@ -1757,6 +1856,9 @@ func (e *engineImpl) runPauseRerank(gen uint64) {
 			continue
 		}
 		c := e.candidates[i]
+		if protectWhole2Char && c.Length == 2 && c.Source == SourceSentence {
+			continue
+		}
 		reqCands = append(reqCands, reranker.RerankCandidate{
 			Index:       i,
 			Text:        c.Text,
@@ -1825,6 +1927,8 @@ func (e *engineImpl) runPauseRerank(gen uint64) {
 		scores,
 		weights,
 		topK,
+		len(rawASCII),
+		protectWhole2Char,
 		e.fusedScores[:0],
 		e.candRank[:0],
 	)
@@ -1854,6 +1958,8 @@ func applyRerankFusion(
 	scores []reranker.RerankScore,
 	weights reranker.FusionWeights,
 	topK int,
+	fullLen int,
+	protectWhole2Char bool,
 	fusedBuf []reranker.RerankScore,
 	rankBuf []int,
 ) ([]reranker.RerankScore, []int) {
@@ -1870,8 +1976,9 @@ func applyRerankFusion(
 	fused := reranker.FuseScores(reqCands, scores, weights, fusedBuf[:0])
 
 	for i := 0; i < topK; i++ {
+		cands[i].AIPromoted = false
 		var rawRerank float64
-		if i < len(meta) && meta[i].RareReading {
+		if (i < len(meta) && meta[i].RareReading) || (protectWhole2Char && cands[i].Length == 2 && cands[i].Source == SourceSentence) {
 			rawRerank = minRaw
 		} else if i < len(scores) && scores[i].Index == i {
 			rawRerank = scores[i].Score
@@ -1895,6 +2002,26 @@ func applyRerankFusion(
 			rankBuf = append(rankBuf, i)
 		}
 		slices.SortStableFunc(rankBuf, func(a, b int) int {
+			if fullLen > 0 && a < len(meta) && b < len(meta) {
+				fullA := meta[a].RawEnd == fullLen
+				fullB := meta[b].RawEnd == fullLen
+				if fullA != fullB {
+					if fullA {
+						return -1
+					}
+					return 1
+				}
+			}
+			if protectWhole2Char {
+				spliceA := cands[a].Length == 2 && cands[a].Source == SourceSentence
+				spliceB := cands[b].Length == 2 && cands[b].Source == SourceSentence
+				if spliceA != spliceB {
+					if spliceA {
+						return 1
+					}
+					return -1
+				}
+			}
 			if cands[a].Score > cands[b].Score {
 				return -1
 			}
@@ -1909,8 +2036,11 @@ func applyRerankFusion(
 			copy(tmpC[:topK], cands[:topK])
 			copy(tmpM[:topK], meta[:topK])
 			for i := 0; i < topK; i++ {
-				cands[i] = tmpC[rankBuf[i]]
-				meta[i] = tmpM[rankBuf[i]]
+				origIdx := rankBuf[i]
+				c := tmpC[origIdx]
+				c.AIPromoted = (i < origIdx) && (c.Breakdown.RerankScore > 0)
+				cands[i] = c
+				meta[i] = tmpM[origIdx]
 			}
 		} else {
 			dynC := make([]Candidate, topK)
@@ -1918,8 +2048,11 @@ func applyRerankFusion(
 			copy(dynC, cands[:topK])
 			copy(dynM, meta[:topK])
 			for i := 0; i < topK; i++ {
-				cands[i] = dynC[rankBuf[i]]
-				meta[i] = dynM[rankBuf[i]]
+				origIdx := rankBuf[i]
+				c := dynC[origIdx]
+				c.AIPromoted = (i < origIdx) && (c.Breakdown.RerankScore > 0)
+				cands[i] = c
+				meta[i] = dynM[origIdx]
 			}
 		}
 	}
@@ -1985,9 +2118,9 @@ func (e *engineImpl) makeModeChangedActionLocked() Action {
 	return act
 }
 
-func (e *engineImpl) hasShiftLSingleTapBinding() bool {
+func (e *engineImpl) hasShiftSingleTapBinding(canonName string) bool {
 	for _, b := range e.toggleCNENBinds {
-		if b.canonName == "Shift_L" && !b.ctrl && !b.alt && !b.super {
+		if b.canonName == canonName && !b.ctrl && !b.alt && !b.super {
 			return true
 		}
 	}
@@ -2240,7 +2373,7 @@ func matchesAnyBinding(nk normalizedKey, binds []keyBinding) bool {
 }
 
 func matchesBinding(nk normalizedKey, b keyBinding) bool {
-	if b.canonName == "Shift_L" && !b.ctrl && !b.alt && !b.super && !b.shift {
+	if (b.canonName == "Shift_L" || b.canonName == "Shift_R") && !b.ctrl && !b.alt && !b.super && !b.shift {
 		// Handled via single-tap release detector in ProcessKey.
 		return false
 	}

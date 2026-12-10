@@ -77,6 +77,7 @@ type Candidate struct {
 	WordID      uint32          `json:"word_id"`      // dict word ID (0 if user/composed)
 	Length      uint8           `json:"length"`       // rune count
 	Source      CandidateSource `json:"source"`
+	AIPromoted  bool            `json:"ai_promoted,omitempty"` // true when AI reranker promoted this candidate's rank
 	Score       float64         `json:"score"`
 	Breakdown   ScoreBreakdown  `json:"breakdown"`
 }

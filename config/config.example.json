@@ -21,6 +21,7 @@
     "enabled": true,
     "max_candidates": 4,
     "commit_on_space": true,
+    "select_modifier": "alt",
     "icon": "✦"
   }
 }

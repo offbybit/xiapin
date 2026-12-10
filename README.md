@@ -102,16 +102,17 @@ cd xiapin-v0.1.1-linux-amd64
     "enabled": true,
     "max_candidates": 4,
     "commit_on_space": true,
+    "select_modifier": "alt",
     "icon": "✦"
   }
 }
 ```
 
 - **切换双拼方案**：把 `"scheme": { "name": "ms" }` 改成 `xiaohe`（小鹤）、`ziranma`（自然码）、`ziguang`（紫光）、`abc`、`zwzx`、`pyjj`。
-- **开启/关闭上屏后联想续写**：把 `"predict"` 下的 `"enabled"` 设为 `true` 或 `false`（如果希望联想时按空格直接出空格而不是选第一个词，把 `"commit_on_space"` 设为 `false`）。
+- **开启/关闭上屏后联想续写**：可在 Fcitx 托盘右键菜单一键开关「智能联想」，或在配置菜单 / `"predict"` 中调整 `enabled`、`max_candidates`、`commit_on_space` 和 `select_modifier`（默认 `"alt"`，即联想时按主键盘数字 `0~9` 直接输入数字，用 `Space` / `↑↓` 或 `Alt+1~4` 选联想词）。
 - **常用快捷键**：
   - `左 Shift` 单击 / `Ctrl+Space`：切换中英文
-  - `Space` / `1~7`：选词上屏
+  - `Space` / `1~7`：拼字选词上屏（联想浮窗时默认用 `Space` / `Alt+1~4` 选词，主键盘数字 `0~9` 直接输入数字）
   - `-` / `=` 或 `PgUp` / `PgDn`：翻页
   - `Esc`：清空当前输入或关闭联想浮窗
   - `Ctrl+Delete`：删除当前选中的用户自造词
